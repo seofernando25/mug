@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.4 AS build
+FROM oven/bun:1.5.0 AS build
 WORKDIR /app
 
 # Install workspace deps
@@ -12,6 +12,9 @@ RUN bun build --compile apps/bancho/src/index.ts --outfile /app/bancho
 
 # Runtime image: no node_modules needed
 FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+ && apt-get upgrade -y \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /app/bancho /app/bancho
 ENV NODE_ENV=production
