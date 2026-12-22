@@ -1,52 +1,68 @@
-import { drawHighway, getHighwayMetrics } from './rendering/highway';
-import { drawJudgmentText } from './rendering/judgment';
-import { drawReceptor, getReceptorPositions, getReceptorSize } from './rendering/receptor';
-import { NotePool } from './rendering/NotePool';
-import { updateNotes } from './rendering/updateNotes';
-import { redrawNoteGraphicsOnResize } from './rendering/redrawNoteGraphicsOnResize';
-import type { GameState } from './types';
-import type { ChartHitObject } from './types';
 import { Application, Container } from 'pixi.js';
-import { derived, get, writable, type Readable, type Writable } from 'svelte/store';
+import {
+	createEditorProjection,
+	createGameplayProjection,
+	DEFAULT_SKIN,
+	type HighwayMetrics,
+	type IRenderer,
+	type RenderContext,
+	type RenderSkin,
+	type TimeProjection
+} from './rendering/contracts';
+import { createHighway, type HighwayLayer } from './rendering/highway';
+import { JudgmentPool } from './rendering/JudgmentPool';
+import { computeHighwayMetrics } from './rendering/metrics';
+import { NotePool } from './rendering/NotePool';
+import { createReceptors, type ReceptorLayer } from './rendering/receptor';
+import { Timing, updateNotes } from './rendering/updateNotes';
+import { collectVisibleNotes } from './rendering/visibility';
+import type { GameState } from './types';
 
-interface RendererOptions {
+export interface PixiRendererOptions {
 	container: HTMLElement;
 	lanes: number;
 	scrollSpeed?: number;
+	skin?: RenderSkin;
 }
 
-export class GameRenderer {
+export class GameRenderer implements IRenderer {
 	private app: Application;
 	private mainContainer: Container;
 	private notePool: NotePool | null = null;
-	public highwayMetricsStore!: Readable<ReturnType<typeof getHighwayMetrics>>;
-	private receptorPositions!: ReturnType<typeof getReceptorPositions>;
-	private receptorSize!: Readable<{ width: number; height: number }>;
-	private highway: ReturnType<typeof drawHighway> | null = null;
-	private receptors: ReturnType<typeof drawReceptor> | null = null;
-	private activeJudgment: ReturnType<typeof drawJudgmentText> | null = null;
+	private highway: HighwayLayer | null = null;
+	private receptors: ReceptorLayer | null = null;
+	private judgmentPool: JudgmentPool | null = null;
+
+	private metrics: HighwayMetrics;
+	private skin: RenderSkin;
 	private scrollSpeed: number;
-	private initialized = false;
-	private opts: RendererOptions;
-	private lastRenderTimeMs: number | null = null;
-	private appWidth!: Writable<number>;
-	private appHeight!: Writable<number>;
 	private lanes: number;
+	private projectY: TimeProjection;
+	private isEditorMode = false;
+	private editorPixelsPerSecond = 100;
 
-	// Editor mode properties
-	editorMode: boolean = false;
-	editorViewCenterTimeMs: number = 0;
-	editorPixelsPerSecond: number = 100; // Default: 100 pixels per second
+	private initialized = false;
+	private opts: PixiRendererOptions;
+	private lastRenderTimeMs: number | null = null;
+	private metricsListeners = new Set<(metrics: HighwayMetrics) => void>();
 
-	constructor(opts: RendererOptions) {
+	constructor(opts: PixiRendererOptions) {
 		this.opts = opts;
 		this.scrollSpeed = opts.scrollSpeed ?? 1.0;
 		this.lanes = opts.lanes;
+		this.skin = opts.skin ?? DEFAULT_SKIN;
+		this.projectY = createGameplayProjection(this.scrollSpeed);
+		this.metrics = computeHighwayMetrics(
+			this.lanes,
+			opts.container.clientWidth || 800,
+			opts.container.clientHeight || 600,
+			this.skin
+		);
 		this.app = new Application();
 		this.mainContainer = new Container();
 	}
 
-	async init() {
+	async init(): Promise<void> {
 		const { container } = this.opts;
 
 		await this.app.init({
@@ -54,7 +70,7 @@ export class GameRenderer {
 			width: container.clientWidth,
 			height: container.clientHeight,
 			antialias: true,
-			resolution: window.devicePixelRatio || 1,
+			resolution: globalThis.devicePixelRatio || 1,
 			autoDensity: true,
 			backgroundColor: 0x000000,
 			backgroundAlpha: 0.0
@@ -62,150 +78,143 @@ export class GameRenderer {
 
 		container.appendChild(this.app.canvas);
 
-		this.appWidth = writable(this.app.screen.width);
-		this.appHeight = writable(this.app.screen.height);
-		this.highwayMetricsStore = derived(
-			[this.appHeight, this.appWidth],
-			([height, width]: [number, number]) => getHighwayMetrics(this.lanes, width, height)
-		);
-		const initialMetrics = get(this.highwayMetricsStore);
-		this.notePool = new NotePool(this.mainContainer, initialMetrics.laneWidth);
-		this.receptorPositions = getReceptorPositions(this.highwayMetricsStore);
-		this.receptorSize = derived(
-			[this.appHeight, this.appWidth],
-			([height, width]: [number, number]) => getReceptorSize(width, height)
+		this.metrics = computeHighwayMetrics(
+			this.lanes,
+			this.app.screen.width,
+			this.app.screen.height,
+			this.skin
 		);
 
+		this.notePool = new NotePool(this.mainContainer, this.metrics, this.skin);
 		this.app.stage.addChild(this.mainContainer);
-		this.highway = drawHighway(this.app, this.mainContainer, this.highwayMetricsStore);
-		this.receptors = drawReceptor(this.mainContainer, this.receptorPositions, this.receptorSize);
+		this.highway = createHighway(this.mainContainer, this.metrics, this.skin);
+		this.receptors = createReceptors(this.mainContainer, this.metrics, this.skin);
+		this.judgmentPool = new JudgmentPool(this.mainContainer, this.skin);
+
 		this.initialized = true;
+		this.notifyMetricsListeners();
+	}
+
+	getMetrics(): HighwayMetrics {
+		return this.metrics;
+	}
+
+	onMetricsChange(cb: (metrics: HighwayMetrics) => void): () => void {
+		this.metricsListeners.add(cb);
+		return () => {
+			this.metricsListeners.delete(cb);
+		};
+	}
+
+	private notifyMetricsListeners(): void {
+		for (const cb of this.metricsListeners) {
+			cb(this.metrics);
+		}
+	}
+
+	setTimeProjection(projection: TimeProjection, isEditorMode: boolean = false): void {
+		this.projectY = projection;
+		this.isEditorMode = isEditorMode;
 	}
 
 	setEditorMode(enabled: boolean): void {
-		this.editorMode = enabled;
+		this.isEditorMode = enabled;
+		if (enabled) {
+			this.projectY = createEditorProjection(this.editorPixelsPerSecond);
+		} else {
+			this.projectY = createGameplayProjection(this.scrollSpeed);
+		}
 	}
 
-	setEditorViewport(centerTimeMs: number, pixelsPerSecond: number): void {
-		this.editorViewCenterTimeMs = centerTimeMs;
+	setEditorViewport(_centerTimeMs: number, pixelsPerSecond: number): void {
 		this.editorPixelsPerSecond = pixelsPerSecond;
+		if (this.isEditorMode) {
+			this.projectY = createEditorProjection(pixelsPerSecond);
+		}
 	}
 
-	render(state: GameState, timeMs: number) {
+	private createContext(timeMs: number, deltaMs: number): RenderContext {
+		return {
+			currentTimeMs: timeMs,
+			deltaMs,
+			metrics: this.metrics,
+			projectY: this.projectY,
+			isEditorMode: this.isEditorMode,
+			skin: this.skin
+		};
+	}
+
+	render(state: GameState, timeMs: number): void {
 		if (!this.initialized || !this.notePool) return;
+
 		const deltaMs =
 			this.lastRenderTimeMs === null ? 0 : Math.max(0, timeMs - this.lastRenderTimeMs);
 		this.lastRenderTimeMs = timeMs;
 
-		const metrics = get(this.highwayMetricsStore);
-		const judged = new Set<number>();
-		const visible = state.notes.map((n) => {
-			if (n.isHit || n.isMissed || n.holdBroken) judged.add(Number(n.id));
-			return {
-				...n,
-				isActivelyHeld: n.isHolding,
-				holdBroken: n.holdBroken,
-				holdSatisfied: n.holdSatisfied
-			} as ChartHitObject & {
-				isActivelyHeld?: boolean;
-				holdBroken?: boolean;
-				holdSatisfied?: boolean;
-			};
-		});
+		this.receptors?.update(deltaMs);
+		this.judgmentPool?.update(deltaMs);
 
-		updateNotes(
-			timeMs,
-			this.notePool,
-			metrics.x,
-			metrics.laneWidth,
-			metrics.receptorYPosition,
-			metrics.receptorYPosition,
-			this.scrollSpeed ?? 1,
-			this.app.screen.height,
-			visible,
-			judged,
-			this.editorMode, // Pass editor mode flag
-			this.editorViewCenterTimeMs, // Pass editor viewport center time
-			this.editorPixelsPerSecond // Pass editor pixels per second (zoom)
-		);
+		let minVisibleTime: number;
+		let maxVisibleTime: number;
 
-		// Animate and clean up single judgment text
-		if (this.activeJudgment) {
-			this.activeJudgment.updateAnimation(deltaMs);
-			// Fallback absolute lifetime of 800ms
-			if (this.activeJudgment.alpha <= 0.01) {
-				this.activeJudgment.parent?.removeChild(this.activeJudgment);
-				this.activeJudgment.destroy();
-				this.activeJudgment = null;
-			}
-		}
-	}
-
-	flashLane(lane: number) {
-		if (this.receptors?.receptors?.[lane]) {
-			this.receptors.receptors[lane].flash();
-		}
-	}
-
-	showJudgment(lane: number, judgment: string, _color?: number) {
-		const metrics = get(this.highwayMetricsStore);
-
-		// Destroy previous judgment if it exists to override
-		if (this.activeJudgment) {
-			this.activeJudgment.parent?.removeChild(this.activeJudgment);
-			this.activeJudgment.destroy();
-			this.activeJudgment = null;
+		if (this.isEditorMode) {
+			const pps = Math.max(1, this.editorPixelsPerSecond);
+			const halfWindowMs = ((this.metrics.height / 2 + 200) * 1000) / pps;
+			minVisibleTime = timeMs - halfWindowMs;
+			maxVisibleTime = timeMs + halfWindowMs;
+		} else {
+			minVisibleTime = timeMs - Timing.NOTE_RENDER_GRACE_PERIOD_MS;
+			maxVisibleTime = timeMs + Timing.LOOKAHEAD_SECONDS * 1000;
 		}
 
-		// Center on highway, slightly above receptors
-		const centerX = metrics.x + metrics.width / 2;
-		const yPos = metrics.receptorYPosition - metrics.height * 0.1; // 10% up from receptors
-
-		this.activeJudgment = drawJudgmentText(this.app, this.mainContainer, judgment, centerX, yPos);
+		const visibleNotes = collectVisibleNotes(state.notes, minVisibleTime, maxVisibleTime);
+		const ctx = this.createContext(timeMs, deltaMs);
+		updateNotes(ctx, this.notePool, visibleNotes);
 	}
 
-	handleResize(songTimeMs?: number) {
+	flashLane(lane: number): void {
+		this.receptors?.flash(lane);
+	}
+
+	setLanePressed(lane: number, pressed: boolean): void {
+		this.receptors?.setPressed(lane, pressed);
+		this.highway?.triggerLaneIllumination(lane, pressed);
+	}
+
+	showJudgment(_lane: number, judgment: string): void {
+		if (!this.judgmentPool) return;
+		const centerX = this.metrics.x + this.metrics.width / 2;
+		const yPos = this.metrics.receptorYPosition - this.metrics.height * 0.1;
+		this.judgmentPool.show(judgment, centerX, yPos, this.metrics);
+	}
+
+	resize(width: number, height: number, songTimeMs: number = 0): void {
 		if (!this.initialized) return;
 
-		// Get actual container dimensions
-		const container = this.opts.container;
-		const newWidth = container.clientWidth;
-		const newHeight = container.clientHeight;
+		this.metrics = computeHighwayMetrics(this.lanes, width, height, this.skin);
+		this.notifyMetricsListeners();
 
-		// Update the dimension stores to trigger highway metrics recalculation
-		this.appWidth.set(newWidth);
-		this.appHeight.set(newHeight);
-
-		// Get the updated metrics
-		const metrics = get(this.highwayMetricsStore);
-
-		// Redraw notes if we have the current song time
 		if (this.notePool) {
-			redrawNoteGraphicsOnResize(
-				this.notePool,
-				metrics.x,
-				metrics.laneWidth,
-				songTimeMs ?? 0, // Provide default value 0 for songTimeMs
-				metrics.receptorYPosition,
-				metrics.receptorYPosition,
-				this.scrollSpeed,
-				metrics.height,
-				this.editorMode, // Pass editor mode flag
-				this.editorViewCenterTimeMs, // Pass editor viewport center time
-				this.editorPixelsPerSecond // Pass editor pixels per second (zoom)
-			);
+			const ctx = this.createContext(songTimeMs, 0);
+			this.notePool.resize(ctx);
 		}
 
-		// Redraw highway with new metrics
-		this.highway?.redraw?.();
-
-		// Resize PIXI renderer to new dimensions (Pixi handles canvas resize if resizeTo is set, but explicit resize is safer)
-		this.app.renderer.resize(newWidth, newHeight);
+		this.highway?.redraw(this.metrics, this.skin);
+		this.receptors?.updateMetrics(this.metrics, this.skin);
+		this.app.renderer.resize(width, height);
 	}
 
-	destroy() {
+	handleResize(songTimeMs?: number): void {
+		const container = this.opts.container;
+		this.resize(container.clientWidth, container.clientHeight, songTimeMs);
+	}
+
+	destroy(): void {
 		this.notePool?.destroy();
-		this.highway?.destroy?.();
+		this.judgmentPool?.destroy();
+		this.highway?.destroy();
+		this.receptors?.destroy();
+		this.metricsListeners.clear();
 		this.app.canvas?.parentElement?.removeChild(this.app.canvas);
 		this.app.destroy({ removeView: true }, { children: true, texture: true });
 	}

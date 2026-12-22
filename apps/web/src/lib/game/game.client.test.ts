@@ -95,17 +95,59 @@ mock.module('@mug/engine', () => ({
 			this.render = mock();
 			this.destroy = mock();
 			this.handleResize = mock();
+			this.resize = mock();
 			this.showJudgment = mock();
 			this.flashLane = mock();
-			this.highwayMetricsStore = { subscribe: mock(() => () => {}) };
+			this.setLanePressed = mock();
+			this.getMetrics = mock(() => ({
+				x: 200,
+				y: 0,
+				width: 400,
+				height: 600,
+				numLanes: 4,
+				laneWidth: 100,
+				receptorYPosition: 510,
+				judgmentLineYPosition: 480,
+				noteWidth: 90,
+				noteHeight: 18
+			}));
 		}
 		init: any;
 		render: any;
 		destroy: any;
 		handleResize: any;
+		resize: any;
 		showJudgment: any;
 		flashLane: any;
-		highwayMetricsStore: any;
+		setLanePressed: any;
+		getMetrics: any;
+	},
+	Fretboard3DRenderer: class {
+		init = mock().mockResolvedValue(undefined);
+		render = mock();
+		destroy = mock();
+		handleResize = mock();
+		resize = mock();
+		showJudgment = mock();
+		flashLane = mock();
+		setLanePressed = mock();
+		getMetrics = mock(() => ({
+			x: 0,
+			y: 0,
+			width: 800,
+			height: 600,
+			numLanes: 6,
+			laneWidth: 100,
+			receptorYPosition: 510,
+			judgmentLineYPosition: 480,
+			noteWidth: 90,
+			noteHeight: 18
+		}));
+	},
+	MpmWorkletDetector: class {
+		start = mock().mockResolvedValue(undefined);
+		stop = mock();
+		onPitchFrame = mock(() => () => {});
 	}
 }));
 
@@ -176,9 +218,11 @@ const mockSong: ClientSong = {
 const mockChart: ClientChart = {
 	id: 'test-chart',
 	songId: 'test-song',
+	mode: 'vsrg',
 	difficultyName: 'Easy',
 	lanes: 4,
 	noteScrollSpeed: 1.0,
+	tuning: null,
 	lyrics: null,
 	hitObjects: []
 };

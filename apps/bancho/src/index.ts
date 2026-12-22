@@ -4,7 +4,6 @@ import { RoomManager, type PlayerData } from './state';
 import { TypedSocket } from './socket-helper';
 import { type } from 'arktype';
 import type { Server, ServerWebSocket } from 'bun';
-import { redis } from 'bun';
 
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 const MAX_DB_CONNECTIONS = Number(process.env.BANCHO_DB_POOL_MAX ?? 2);
@@ -14,7 +13,6 @@ void MAX_DB_CONNECTIONS;
 
 const connections = new Set<ServerWebSocket<PlayerData>>();
 const roomManager = new RoomManager((event) => {
-	redis.publish('global-lobby', JSON.stringify(event));
 	// Broadcast lobby events to all connected clients
 	const packet = JSON.stringify({ op: 'room_event', data: event });
 	for (const client of connections) {

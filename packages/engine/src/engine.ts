@@ -1,20 +1,38 @@
-import type { ChartHitObject } from './types';
-import { DEFAULT_CONFIG, SCORING, getJudgment } from './rules';
-import type { EngineNote, GameConfig, GameEvent, GameState, Judgment } from './types';
+import { GuitarMode } from './modes/GuitarMode';
+import { VsrgMode } from './modes/VsrgMode';
+import { DEFAULT_CONFIG, SCORING } from './rules';
+import type {
+	ChartHitObject,
+	EngineNote,
+	GameConfig,
+	GameEvent,
+	GameInput,
+	GameState,
+	GuitarNoteMeta,
+	IGameMode,
+	Judgment,
+	ModeContext
+} from './types';
 
 export class RhythmEngine {
 	public state: GameState;
 	public config: GameConfig;
+	public readonly mode: IGameMode;
 
 	private upcomingIndex = 0;
 
 	constructor(chart: ChartHitObject[], config?: Partial<GameConfig>) {
 		this.config = { ...DEFAULT_CONFIG, ...config };
+		this.mode =
+			this.config.customMode ??
+			(this.config.mode === 'guitar' ? new GuitarMode() : new VsrgMode());
+
 		const notes: EngineNote[] = [...chart]
 			.sort((a, b) => a.time - b.time)
 			.map((n, idx) => ({
 				...n,
 				id: n.id ?? idx,
+				meta: (n.meta as GuitarNoteMeta | null | undefined) ?? null,
 				isHit: false,
 				isMissed: false,
 				isHolding: false,
@@ -27,6 +45,18 @@ export class RhythmEngine {
 			combo: 0,
 			maxCombo: 0,
 			notes
+		};
+	}
+
+	private createModeContext(): ModeContext {
+		return {
+			state: this.state,
+			config: this.config,
+			upcomingIndex: this.upcomingIndex,
+			applyHit: (note, judgment) => this.applyHit(note, judgment),
+			applyHoldRelease: (note, judgment) => this.applyHoldRelease(note, judgment),
+			applyMiss: (note, events) => this.applyMiss(note, events),
+			breakHold: (note, events) => this.breakHold(note, events)
 		};
 	}
 
@@ -53,7 +83,6 @@ export class RhythmEngine {
 			break;
 		}
 
-		// Hold completion/timeout
 		for (const note of this.state.notes) {
 			if (note.note_type !== 'hold') continue;
 
@@ -65,59 +94,44 @@ export class RhythmEngine {
 			}
 		}
 
+		this.mode.onUpdate?.(timeMs, this.createModeContext(), events);
 		return events;
 	}
 
+	processInput(input: GameInput): GameEvent[] {
+		return this.mode.handleInput(input, this.createModeContext());
+	}
+
 	submitInput(lane: number, timeMs: number): GameEvent | null {
-		const missWindow = this.config.timingWindows.meh;
-
-		for (let i = this.upcomingIndex; i < this.state.notes.length; i++) {
-			const note = this.state.notes[i];
-			if (note.lane !== lane) continue;
-			if (note.isHit || note.isMissed) continue;
-			if (note.time > timeMs + missWindow) break;
-
-			const diff = note.time - timeMs;
-			const judgment = getJudgment(diff, this.config);
-			if (judgment === 'IGNORE') continue;
-			if (judgment === 'MISS') {
-				// too late, let update handle miss
-				continue;
-			}
-
-			return this.applyHit(note, judgment);
-		}
-
-		return null;
+		const events = this.processInput({ kind: 'lane_press', lane, timeMs });
+		return events[0] ?? null;
 	}
 
 	releaseInput(lane: number, timeMs: number): GameEvent | null {
-		const note = this.state.notes.find(
-			(n) => n.lane === lane && n.note_type === 'hold' && n.isHolding && !n.holdSatisfied
-		);
-		if (!note) return null;
+		const events = this.processInput({ kind: 'lane_release', lane, timeMs });
+		return events[0] ?? null;
+	}
 
-		note.isHolding = false;
-		const endTime = note.time + (note.duration ?? 0);
-		const diff = endTime - timeMs;
-		const judgment = getJudgment(diff, this.config);
-
-		if (judgment === 'IGNORE' || judgment === 'MISS') {
-			return this.breakHold(note, []);
+	/**
+	 * Resets note hit/miss state at or after `timeMs` and rewinds `upcomingIndex`
+	 * so Practice Mode can cleanly loop any region repeatedly.
+	 */
+	resetForSeek(timeMs: number): void {
+		let firstUpcoming = this.state.notes.length;
+		for (let i = 0; i < this.state.notes.length; i++) {
+			const note = this.state.notes[i];
+			if (note.time >= timeMs - 50) {
+				note.isHit = false;
+				note.isMissed = false;
+				note.isHolding = false;
+				note.holdSatisfied = false;
+				note.holdBroken = false;
+				if (firstUpcoming === this.state.notes.length) {
+					firstUpcoming = i;
+				}
+			}
 		}
-
-		note.holdSatisfied = true;
-		note.isHit = true;
-		const score = SCORING.holdRelease[judgment];
-		this.addScore(score);
-
-		return {
-			type: 'hit',
-			noteId: note.id,
-			judgment,
-			scoreDelta: score,
-			lane: note.lane
-		};
+		this.upcomingIndex = firstUpcoming;
 	}
 
 	private applyHit(note: EngineNote, judgment: Judgment): GameEvent {
@@ -137,7 +151,23 @@ export class RhythmEngine {
 		};
 	}
 
-	private applyMiss(note: EngineNote, events: GameEvent[]) {
+	private applyHoldRelease(note: EngineNote, judgment: Judgment): GameEvent {
+		note.holdSatisfied = true;
+		note.isHit = true;
+		note.isHolding = false;
+		const score = SCORING.holdRelease[judgment];
+		this.addScore(score);
+
+		return {
+			type: 'hit',
+			noteId: note.id,
+			judgment,
+			scoreDelta: score,
+			lane: note.lane
+		};
+	}
+
+	private applyMiss(note: EngineNote, events: GameEvent[]): void {
 		if (note.isMissed) return;
 		note.isMissed = true;
 		note.isHit = false;
@@ -160,7 +190,7 @@ export class RhythmEngine {
 		return event;
 	}
 
-	private addScore(amount: number) {
+	private addScore(amount: number): void {
 		this.state.score += amount;
 		this.state.combo += 1;
 		if (this.state.combo > this.state.maxCombo) this.state.maxCombo = this.state.combo;

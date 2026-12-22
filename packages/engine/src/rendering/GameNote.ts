@@ -1,10 +1,9 @@
-import type { ChartHitObject } from '$lib/types';
-import { Colors, GameplaySizingConstants } from './constants';
 import { type Container, Graphics } from 'pixi.js';
-import { getNoteYPosition, getEditorNoteYPosition } from './noteUtils';
+import type { EngineNote } from '../types';
+import { DEFAULT_SKIN, type HighwayMetrics, type RenderContext, type RenderSkin } from './contracts';
 
 export class GameNote {
-	id: number;
+	id: string | number;
 	headGraphics: Graphics;
 	lane: number;
 	originalTime: number;
@@ -17,198 +16,146 @@ export class GameNote {
 	isSatisfied: boolean = false;
 	private prevIsActivelyHeld: boolean = false;
 
-	protected noteData: ChartHitObject;
-	laneWidth: number;
+	protected noteData: EngineNote;
+	protected metrics: HighwayMetrics;
+	protected skin: RenderSkin;
 
-	constructor(noteData: ChartHitObject, laneWidth: number) {
+	constructor(noteData: EngineNote, metrics: HighwayMetrics, skin: RenderSkin = DEFAULT_SKIN) {
 		this.id = noteData.id;
 		this.noteData = noteData;
 		this.lane = noteData.lane;
 		this.originalTime = noteData.time;
 		this.effectiveScrollTime = noteData.time;
 		this.note_type = noteData.note_type;
-		this.laneWidth = laneWidth;
+		this.metrics = metrics;
+		this.skin = skin;
 
 		this.headGraphics = new Graphics();
-		this._createOrUpdateHeadGraphics();
+		this._buildHeadGraphics();
+		this._applyHeadTint();
 		this.headGraphics.visible = false;
 		this.isVisible = false;
 		this.prevIsActivelyHeld = false;
 	}
 
-	protected _createOrUpdateHeadGraphics() {
-		const noteVisualWidth = this.laneWidth * 0.9;
-		const noteHeight = 30; // Fixed height for the rectangle
-		const headColor = Colors.LANE_COLORS[this.lane % Colors.LANE_COLORS.length];
-
+	protected _buildHeadGraphics(): void {
+		const w = this.metrics.noteWidth;
+		const h = this.metrics.noteHeight;
 		this.headGraphics.clear();
-		// Draw a rectangle centered horizontally
-		this.headGraphics
-			.rect(-noteVisualWidth / 2, -noteHeight / 2, noteVisualWidth, noteHeight)
-			.fill({ color: headColor });
+		this.headGraphics.rect(-w / 2, -h / 2, w, h).fill({ color: 0xffffff });
 	}
 
-	addToStage(stage: Container) {
+	protected _applyHeadTint(): void {
+		const laneColor = this.skin.laneColors[this.lane % this.skin.laneColors.length];
+		this.headGraphics.tint = laneColor;
+		this.headGraphics.alpha = 1;
+	}
+
+	addToStage(stage: Container): void {
 		if (!this.headGraphics.parent) {
 			stage.addChild(this.headGraphics);
 		}
 	}
 
-	removeFromStage() {
+	removeFromStage(): void {
 		if (this.headGraphics.parent) {
 			this.headGraphics.parent.removeChild(this.headGraphics);
 		}
 	}
 
-	show() {
+	show(): void {
 		this.headGraphics.visible = true;
 		this.isVisible = true;
 	}
 
-	hide() {
+	hide(): void {
 		this.headGraphics.visible = false;
 		this.isVisible = false;
 	}
 
-	reset(newNoteData: ChartHitObject, newLaneWidth: number) {
+	reset(newNoteData: EngineNote, metrics: HighwayMetrics, skin: RenderSkin = DEFAULT_SKIN): void {
+		const dimensionsChanged =
+			this.metrics.noteWidth !== metrics.noteWidth ||
+			this.metrics.noteHeight !== metrics.noteHeight;
+
 		this.noteData = newNoteData;
 		this.id = newNoteData.id;
 		this.lane = newNoteData.lane;
 		this.originalTime = newNoteData.time;
 		this.effectiveScrollTime = newNoteData.time;
 		this.note_type = newNoteData.note_type;
-		this.laneWidth = newLaneWidth;
+		this.metrics = metrics;
+		this.skin = skin;
 
 		this.isJudged = false;
 		this.isActivelyHeld = false;
+		this.isBroken = false;
+		this.isSatisfied = false;
 		this.prevIsActivelyHeld = false;
 
-		this._createOrUpdateHeadGraphics();
+		if (dimensionsChanged) {
+			this._buildHeadGraphics();
+		}
+		this._applyHeadTint();
 		this.hide();
 	}
 
-	reposition(
-		highwayX: number,
-		songTimeMs: number, // Current playback time (gameplay)
-		hitZoneY: number, // Receptor Y position (gameplay)
-		receptorYPosition: number, // Receptor Y position (gameplay)
-		scrollSpeed: number, // Gameplay scroll speed
-		canvasHeight: number,
-		isEditorMode: boolean, // New: Editor mode flag
-		editorViewCenterTimeMs: number, // New: Editor viewport center time
-		editorPixelsPerSecond: number // New: Editor zoom level
-	) {
-		const laneCenterX = highwayX + this.lane * this.laneWidth + this.laneWidth / 2;
+	reposition(ctx: RenderContext): void {
+		const { metrics, currentTimeMs, projectY, isEditorMode } = ctx;
+		const laneCenterX = metrics.x + this.lane * metrics.laneWidth + metrics.laneWidth / 2;
 		let idealHeadY: number;
 
 		if (isEditorMode) {
-			idealHeadY = getEditorNoteYPosition(
-				this.originalTime, // In editor, use original time for positioning
-				editorViewCenterTimeMs,
-				editorPixelsPerSecond,
-				canvasHeight
-			);
-		} else {
-			if (this.note_type === 'hold') {
-				if (this.isActivelyHeld) {
-					idealHeadY = hitZoneY;
-				} else {
-					if (this.prevIsActivelyHeld) {
-						const scrollPixelsPerSecond = canvasHeight * 0.6 * scrollSpeed;
-						if (scrollPixelsPerSecond > 0) {
-							this.effectiveScrollTime =
-								songTimeMs + ((receptorYPosition - hitZoneY) * 1000) / scrollPixelsPerSecond;
-						} else {
-							// Fallback if scroll speed is zero, should not happen in normal gameplay.
-						}
-						idealHeadY = hitZoneY;
-					} else {
-						idealHeadY = getNoteYPosition(
-							this.effectiveScrollTime,
-							songTimeMs,
-							receptorYPosition,
-							scrollSpeed,
-							canvasHeight
-						);
-					}
-				}
+			idealHeadY = projectY(this.originalTime, currentTimeMs, metrics);
+		} else if (this.note_type === 'hold') {
+			if (this.isActivelyHeld) {
+				idealHeadY = metrics.receptorYPosition;
+			} else if (this.prevIsActivelyHeld) {
+				this.effectiveScrollTime = currentTimeMs;
+				idealHeadY = metrics.receptorYPosition;
 			} else {
-				idealHeadY = getNoteYPosition(
-					this.effectiveScrollTime,
-					songTimeMs,
-					receptorYPosition,
-					scrollSpeed,
-					canvasHeight
-				);
+				idealHeadY = projectY(this.effectiveScrollTime, currentTimeMs, metrics);
 			}
+		} else {
+			idealHeadY = projectY(this.effectiveScrollTime, currentTimeMs, metrics);
 		}
 
 		this.headGraphics.x = laneCenterX;
 		this.headGraphics.y = idealHeadY;
-
 		this.prevIsActivelyHeld = this.isActivelyHeld;
 	}
 
-	onResize(
-		newLaneWidth: number,
-		highwayX: number,
-		songTimeMs: number,
-		hitZoneY: number,
-		receptorYPosition: number,
-		scrollSpeed: number,
-		canvasHeight: number,
-		isEditorMode: boolean,
-		editorViewCenterTimeMs: number,
-		editorPixelsPerSecond: number
-	) {
-		this.laneWidth = newLaneWidth;
-		this._createOrUpdateHeadGraphics();
-		this.reposition(
-			highwayX,
-			songTimeMs,
-			hitZoneY,
-			receptorYPosition,
-			scrollSpeed,
-			canvasHeight,
-			isEditorMode,
-			editorViewCenterTimeMs,
-			editorPixelsPerSecond
-		);
+	onResize(ctx: RenderContext): void {
+		this.metrics = ctx.metrics;
+		this.skin = ctx.skin;
+		this._buildHeadGraphics();
+		this._applyHeadTint();
+		this.reposition(ctx);
 	}
 
-	isOffscreen(
-		canvasHeight: number,
-		receptorYPosition: number,
-		songTimeMs: number,
-		scrollSpeed: number,
-		isEditorMode: boolean,
-		editorViewCenterTimeMs: number,
-		editorPixelsPerSecond: number
-	): boolean {
-		let headY: number;
-		if (isEditorMode) {
-			headY = getEditorNoteYPosition(
-				this.originalTime,
-				editorViewCenterTimeMs,
-				editorPixelsPerSecond,
-				canvasHeight
-			);
-			// In editor mode, a note is "offscreen" if it's far above or below the view
-			return headY < -100 || headY > canvasHeight + 100; // Add some buffer
-		} else {
-			headY = getNoteYPosition(
-				this.effectiveScrollTime,
-				songTimeMs,
-				receptorYPosition,
-				scrollSpeed,
-				canvasHeight
-			);
-			// A small visual buffer might be needed if notes are large.
-			return headY > canvasHeight;
+	updateMetrics(metrics: HighwayMetrics, skin: RenderSkin): void {
+		const dimensionsChanged =
+			this.metrics.noteWidth !== metrics.noteWidth ||
+			this.metrics.noteHeight !== metrics.noteHeight;
+		this.metrics = metrics;
+		this.skin = skin;
+		if (dimensionsChanged) {
+			this._buildHeadGraphics();
 		}
+		this._applyHeadTint();
 	}
 
-	getChartHitObject(): ChartHitObject {
+	isOffscreen(ctx: RenderContext): boolean {
+		const time = ctx.isEditorMode ? this.originalTime : this.effectiveScrollTime;
+		const headY = ctx.projectY(time, ctx.currentTimeMs, ctx.metrics);
+
+		if (ctx.isEditorMode) {
+			return headY < -100 || headY > ctx.metrics.height + 100;
+		}
+		return headY > ctx.metrics.height;
+	}
+
+	getNoteData(): EngineNote {
 		return this.noteData;
 	}
 }

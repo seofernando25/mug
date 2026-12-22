@@ -3,7 +3,10 @@
 	import { authClient } from '$lib/auth-client';
 	import { goto } from '$app/navigation';
 	import Waves from '$lib/components/Waves.svelte';
+	import { onMount } from 'svelte';
 	import BottomBar from '$lib/components/BottomBar.svelte';
+	import { Preferences } from '@mug/common';
+	import { resolveTonePreset } from '$lib/stores/tonePresets';
 
 	const sessionData = authClient.useSession();
 	const currentUser = $derived($sessionData.data?.user);
@@ -17,6 +20,12 @@
 			desc: 'Compete with others online'
 		},
 		{
+			label: 'GUITAR STUDIO',
+			href: '/studio',
+			color: 'text-amber-300',
+			desc: 'Tune, shape your tone and jam with a band'
+		},
+		{
 			label: 'EDITOR',
 			href: '/level-creator',
 			color: 'text-yellow-400',
@@ -26,6 +35,18 @@
 	];
 
 	let hoveredIndex = $state<number | null>(null);
+	let activePresetName = $state('');
+
+	const studioLinks = [
+		{ label: 'Tuner', href: '/studio?tab=tuner', hover: 'hover:text-emerald-300' },
+		{ label: 'Tone', href: '/studio?tab=tone', hover: 'hover:text-amber-300' },
+		{ label: 'Session', href: '/studio?tab=session', hover: 'hover:text-cyan-300' }
+	];
+
+	onMount(() => {
+		Preferences.load();
+		activePresetName = resolveTonePreset(Preferences.prefs.guitar.activeTonePresetId).name;
+	});
 </script>
 
 <svelte:head>
@@ -127,8 +148,26 @@
 			{/if}
 		</div>
 
-		<div class="flex-1 px-8">
-			<!-- Spacer / Future News Ticker? -->
+		<div class="flex flex-1 items-center justify-center gap-6 px-8">
+			<div class="flex items-center gap-3 border-l border-gray-700/70 pl-6">
+				<span class="text-[10px] font-bold uppercase tracking-widest text-amber-400/90">Rig</span>
+				<span class="text-xs font-bold text-white">{activePresetName}</span>
+				{#each studioLinks as link}
+					<a
+						href={link.href}
+						class="rounded-md border border-white/10 px-3 py-1.5 text-[11px] font-bold uppercase tracking-widest text-gray-400 transition {link.hover}"
+					>
+						{link.label}
+					</a>
+				{/each}
+			</div>
 		</div>
+
+		<a
+			href="/about"
+			class="font-bold text-gray-400 hover:text-white transition uppercase tracking-widest text-sm"
+		>
+			About
+		</a>
 	</BottomBar>
 </div>

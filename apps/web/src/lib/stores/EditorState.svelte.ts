@@ -72,9 +72,11 @@ export class EditorState {
 	private _chartData: ClientChart = $state({
 		id: `new-chart-${Date.now()}`,
 		songId: 'default-song-id', // Placeholder, should be set when loading/creating a new chart
+		mode: 'vsrg',
 		difficultyName: 'Easy',
 		lanes: 4,
 		noteScrollSpeed: 1.0,
+		tuning: null,
 		lyrics: null,
 		hitObjects: []
 	});

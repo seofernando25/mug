@@ -1,19 +1,23 @@
-import { pgTable, text, timestamp, serial, integer, primaryKey, uuid } from 'drizzle-orm/pg-core';
+import { type InferInsertModel, type InferSelectModel, relations } from 'drizzle-orm';
+import { integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 import { user } from './auth';
 import { chart } from './music';
-import { type InferSelectModel, type InferInsertModel, relations } from 'drizzle-orm';
 
-export const room = pgTable('room', {
-	id: serial('id').primaryKey(),
+export const room = sqliteTable('room', {
+	id: integer('id').primaryKey({ autoIncrement: true }),
 	name: text('name').notNull().unique(),
 	passwordHash: text('password_hash'),
 	ownerId: text('owner_id').references(() => user.id, {
 		onDelete: 'set null',
 		onUpdate: 'cascade'
 	}),
-	createdAt: timestamp('created_at').defaultNow().notNull(),
-	lastActivityAt: timestamp('last_activity_at').defaultNow().notNull(),
-	currentChartId: uuid('current_chart_id').references(() => chart.id, {
+	createdAt: integer('created_at', { mode: 'timestamp_ms' })
+		.$defaultFn(() => new Date())
+		.notNull(),
+	lastActivityAt: integer('last_activity_at', { mode: 'timestamp_ms' })
+		.$defaultFn(() => new Date())
+		.notNull(),
+	currentChartId: text('current_chart_id').references(() => chart.id, {
 		onDelete: 'set null'
 	})
 });
@@ -21,7 +25,7 @@ export const room = pgTable('room', {
 export type Room = InferSelectModel<typeof room>;
 export type NewRoom = InferInsertModel<typeof room>;
 
-export const roomPlayer = pgTable(
+export const roomPlayer = sqliteTable(
 	'room_player',
 	{
 		roomId: integer('room_id')
@@ -30,7 +34,9 @@ export const roomPlayer = pgTable(
 		userId: text('user_id')
 			.notNull()
 			.references(() => user.id, { onDelete: 'cascade', onUpdate: 'cascade' }),
-		joinedAt: timestamp('joined_at').defaultNow().notNull()
+		joinedAt: integer('joined_at', { mode: 'timestamp_ms' })
+			.$defaultFn(() => new Date())
+			.notNull()
 	},
 	(table) => [primaryKey({ columns: [table.roomId, table.userId] })]
 );

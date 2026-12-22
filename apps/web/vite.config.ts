@@ -24,7 +24,8 @@ export default defineConfig({
 			'@mug/db',
 			'@mug/engine',
 			'@mug/game-logic',
-			'pixi.js'
+			'pixi.js',
+			'three'
 		]
 	}
 });

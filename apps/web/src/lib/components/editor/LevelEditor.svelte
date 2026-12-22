@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type { GameRenderer, AudioClock, WebAudioInstance } from '@mug/engine';
+	import { createEditorProjection } from '@mug/engine';
 	import type { EditorState } from '$lib/stores/EditorState.svelte';
 
 	// Props for the component
@@ -35,7 +36,7 @@
 	// Update renderer viewport when editorState's scrollTime or zoom changes
 	$effect(() => {
 		if (gameRenderer) {
-			gameRenderer.setEditorViewport(editorState.scrollTime, editorState.zoom);
+			gameRenderer.setTimeProjection(createEditorProjection(editorState.zoom), true);
 		}
 	});
 
@@ -60,7 +61,7 @@
 				});
 
 				await gameRenderer.init();
-				gameRenderer.setEditorMode(true);
+				gameRenderer.setTimeProjection(createEditorProjection(editorState.zoom), true);
 
 				// Handle container resizing
 				resizeObserver = new ResizeObserver(() => {

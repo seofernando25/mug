@@ -1,29 +1,42 @@
-import { drizzle } from 'drizzle-orm/bun-sql';
+import { Database } from 'bun:sqlite';
+import { mkdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { drizzle } from 'drizzle-orm/bun-sqlite';
 import * as schema from './schema';
 
-// Type-only instance for schema inference
-const _tempDb = drizzle('' as any, { schema });
+const _tempSqlite = new Database(':memory:');
+const _tempDb = drizzle(_tempSqlite, { schema });
 export type DatabaseInstance = typeof _tempDb;
 
 let _db: DatabaseInstance | null = null;
+let _sqlite: Database | null = null;
 
-function getDbInstance() {
+export function resolveDbPath(): string {
+	const raw = process.env.DATABASE_URL;
+	if (!raw || raw.startsWith('postgres://') || raw.startsWith('postgresql://')) {
+		return resolve(import.meta.dir, '../../../data/mug.db');
+	}
+	return raw.startsWith('file:') ? raw.slice(5) : raw;
+}
+
+function getDbInstance(): DatabaseInstance {
 	if (!_db) {
-		if (!process.env.DATABASE_URL) {
-			throw new Error('DATABASE_URL is not set');
+		const dbPath = resolveDbPath();
+		if (dbPath !== ':memory:') {
+			mkdirSync(dirname(dbPath), { recursive: true });
 		}
-		// TODO: configure per-service pool sizes; default small to protect web.
-		_db = drizzle(process.env.DATABASE_URL, { schema });
+		_sqlite = new Database(dbPath, { create: true });
+		_sqlite.exec('PRAGMA journal_mode = WAL;');
+		_sqlite.exec('PRAGMA foreign_keys = ON;');
+		_db = drizzle(_sqlite, { schema });
 	}
 	return _db;
 }
 
-// Lazy getter - only initializes when accessed
 export const db = new Proxy({} as DatabaseInstance, {
 	get(_target, prop) {
 		const instance = getDbInstance();
 		const value = instance[prop as keyof typeof instance];
-		// Bind methods to the instance to preserve 'this' context
 		if (typeof value === 'function') {
 			return value.bind(instance);
 		}
@@ -31,6 +44,6 @@ export const db = new Proxy({} as DatabaseInstance, {
 	}
 });
 
-export function getDb() {
+export function getDb(): DatabaseInstance {
 	return getDbInstance();
 }

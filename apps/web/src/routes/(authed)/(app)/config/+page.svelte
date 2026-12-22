@@ -10,8 +10,53 @@
 	import { goto } from '$app/navigation';
 	import { fade, fly } from 'svelte/transition';
 	import Toggle from '$lib/components/Toggle.svelte';
+	import { Preferences } from '@mug/common';
+	import { GuitarInputBus, type AudioInputDevice } from '@mug/engine';
+	import { getAllTonePresets } from '$lib/stores/tonePresets';
+	import { updateGuitarPrefs } from '$lib/stores/guitarRig';
+
+	let handedness = $state<'right' | 'left'>('right');
+	let inputDeviceId = $state('');
+	let activeTonePresetId = $state('');
+	let monitorEnabled = $state(false);
+	let prefsLoaded = $state(false);
+	let inputDevices = $state<AudioInputDevice[]>([]);
+	const tonePresets = getAllTonePresets();
+
+	function setHandedness(value: 'right' | 'left') {
+		handedness = value;
+		updateGuitarPrefs({ handedness });
+	}
+
+	function setInputDevice(value: string) {
+		inputDeviceId = value;
+		updateGuitarPrefs({ inputDeviceId: value || null });
+	}
+
+	function setTonePreset(value: string) {
+		activeTonePresetId = value;
+		updateGuitarPrefs({ activeTonePresetId: value });
+	}
+
+	// Persist the monitor toggle only after stored prefs have been read, so the
+	// initial default cannot overwrite a saved value.
+	$effect(() => {
+		const value = monitorEnabled;
+		if (prefsLoaded) updateGuitarPrefs({ monitorEnabled: value });
+	});
 
 	onMount(() => {
+		Preferences.load();
+		const g = Preferences.prefs.guitar;
+		handedness = g.handedness;
+		inputDeviceId = g.inputDeviceId ?? '';
+		activeTonePresetId = g.activeTonePresetId;
+		monitorEnabled = g.monitorEnabled;
+		prefsLoaded = true;
+		GuitarInputBus.listAudioInputs()
+			.then((list) => (inputDevices = list))
+			.catch(() => (inputDevices = []));
+
 		const handleKeyDown = (event: KeyboardEvent) => {
 			if (event.key === 'Escape') {
 				goto('/home');
@@ -85,6 +130,83 @@
 						>Flash effects on note hits</span
 					>
 				</div>
+			</div>
+		</section>
+
+		<!-- Guitar & Input -->
+		<section
+			class="p-8 bg-black/40 backdrop-blur-md border border-white/5 rounded-3xl space-y-6 shadow-xl md:col-span-2"
+			in:fly={{ y: 20, delay: 400, duration: 400 }}
+		>
+			<h2 class="text-xs font-black uppercase tracking-[0.4em] text-amber-400 leading-none">
+				Guitar & Input
+			</h2>
+
+			<div class="grid grid-cols-1 md:grid-cols-2 gap-8">
+				<div class="space-y-3">
+					<span class="text-[10px] font-black uppercase tracking-widest text-gray-400">Handedness</span>
+					<div class="flex gap-2">
+						{#each [['right', 'Right-Handed'], ['left', 'Left-Handed']] as [value, label]}
+							<button
+								type="button"
+								onclick={() => setHandedness(value as 'right' | 'left')}
+								class="flex-1 rounded-lg border px-3 py-2 text-xs font-bold uppercase tracking-wider transition {handedness ===
+								value
+									? 'border-amber-500 bg-amber-500/20 text-amber-300'
+									: 'border-zinc-700 text-zinc-400 hover:text-zinc-200'}"
+							>
+								{label}
+							</button>
+						{/each}
+					</div>
+				</div>
+
+				<label class="space-y-3">
+					<span class="block text-[10px] font-black uppercase tracking-widest text-gray-400">
+						Audio Input Device
+					</span>
+					<select
+						value={inputDeviceId}
+						onchange={(e) => setInputDevice((e.currentTarget as HTMLSelectElement).value)}
+						class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white"
+					>
+						<option value="">Default Microphone / Interface</option>
+						{#each inputDevices as device}
+							<option value={device.deviceId}>{device.label}</option>
+						{/each}
+					</select>
+				</label>
+
+				<label class="space-y-3">
+					<span class="block text-[10px] font-black uppercase tracking-widest text-gray-400">
+						Active Tone Preset
+					</span>
+					<select
+						value={activeTonePresetId}
+						onchange={(e) => setTonePreset((e.currentTarget as HTMLSelectElement).value)}
+						class="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-white"
+					>
+						{#each tonePresets as preset}
+							<option value={preset.id}>{preset.name}</option>
+						{/each}
+					</select>
+				</label>
+
+				<div class="flex flex-col gap-2">
+					<Toggle bind:checked={monitorEnabled} label="Live Guitar Monitoring" color="cyan" />
+					<span class="text-[10px] text-gray-500 font-bold uppercase ml-[4.5rem]"
+						>Hear your guitar through the tone chain</span
+					>
+				</div>
+			</div>
+
+			<div class="flex justify-end">
+				<a
+					href="/studio?tab=tuner"
+					class="rounded-lg border border-cyan-700/60 bg-cyan-950/50 px-4 py-2 text-xs font-bold uppercase tracking-wider text-cyan-300 hover:bg-cyan-900/50"
+				>
+					Open Tuner & Calibrate
+				</a>
 			</div>
 		</section>
 

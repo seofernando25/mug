@@ -1,48 +1,44 @@
-import { Sprite, Texture, BlurFilter } from 'pixi.js';
+import { BlurFilter, Color, FillGradient, Graphics } from 'pixi.js';
 
-function hexToRgba(hex: number, alpha: number): string {
-	const r = (hex >> 16) & 255;
-	const g = (hex >> 8) & 255;
-	const b = hex & 255;
-	return `rgba(${r},${g},${b},${alpha})`;
-}
+export class LaneIllumination extends Graphics {
+	private gradient: FillGradient;
+	private illuminationColor: number;
 
-export class LaneIllumination extends Sprite {
 	constructor(laneWidth: number, highwayHeight: number, illuminationColor: number = 0xffffff) {
-		const gradientTexture = LaneIllumination.createGradientTexture(
-			laneWidth,
-			highwayHeight,
-			illuminationColor
-		);
-		super(gradientTexture);
-
-		this.alpha = 0; // Start hidden
+		super();
+		this.illuminationColor = illuminationColor;
+		this.gradient = LaneIllumination.createGradient(illuminationColor);
+		this.draw(laneWidth, highwayHeight);
+		this.alpha = 0;
 
 		const blurFilter = new BlurFilter();
 		blurFilter.blur = 8;
 		this.filters = [blurFilter];
 	}
 
-	private static createGradientTexture(width: number, height: number, color: number): Texture {
-		const canvas = document.createElement('canvas');
-		canvas.width = Math.max(1, width); // Ensure width is at least 1
-		canvas.height = Math.max(1, height); // Ensure height is at least 1
-		const ctx = canvas.getContext('2d');
+	private static createGradient(color: number): FillGradient {
+		return new FillGradient({
+			type: 'linear',
+			start: { x: 0, y: 1 },
+			end: { x: 0, y: 0 },
+			colorStops: [
+				{ offset: 0, color: new Color(color).setAlpha(0.7) },
+				{ offset: 0.8, color: new Color(color).setAlpha(0.2) },
+				{ offset: 1, color: new Color(color).setAlpha(0) }
+			],
+			textureSpace: 'local'
+		});
+	}
 
-		if (!ctx) {
-			console.error('Failed to get 2D context for gradient texture. Returning empty texture.');
-			return Texture.EMPTY; // Use an empty texture as a fallback
-		}
+	private draw(laneWidth: number, highwayHeight: number): void {
+		const w = Math.max(1, laneWidth);
+		const h = Math.max(1, highwayHeight);
+		this.clear();
+		this.rect(0, 0, w, h).fill(this.gradient);
+	}
 
-		const gradient = ctx.createLinearGradient(0, height, 0, 0); // Gradient from bottom to top
-		gradient.addColorStop(0, hexToRgba(color, 0.7)); // Start color at bottom (e.g., 70% alpha)
-		gradient.addColorStop(0.8, hexToRgba(color, 0.2)); // Mid-point fade
-		gradient.addColorStop(1, hexToRgba(color, 0)); // End color at top (fully transparent)
-
-		ctx.fillStyle = gradient;
-		ctx.fillRect(0, 0, width, height);
-
-		return Texture.from(canvas);
+	public resize(laneWidth: number, highwayHeight: number): void {
+		this.draw(laneWidth, highwayHeight);
 	}
 
 	public show(): void {
@@ -57,11 +53,15 @@ export class LaneIllumination extends Sprite {
 		this.position.set(x, y);
 	}
 
-	public updateIlluminationColor(_newColor: number): void {
-		// this.baseIlluminationColor = newColor;
-		// this.texture = LaneIllumination.createGradientTexture(this.laneWidth, this.highwayHeight, newColor);
-		// The texture needs to be updated if color changes.
-		// For simplicity, this is commented out. If dynamic color changes are needed,
-		// this requires careful handling of texture updates and potentially CachingAsBitmap for performance.
+	public updateIlluminationColor(newColor: number, laneWidth: number, highwayHeight: number): void {
+		this.illuminationColor = newColor;
+		this.gradient.destroy();
+		this.gradient = LaneIllumination.createGradient(this.illuminationColor);
+		this.draw(laneWidth, highwayHeight);
+	}
+
+	public override destroy(options?: Parameters<Graphics['destroy']>[0]): void {
+		this.gradient.destroy();
+		super.destroy(options);
 	}
 }

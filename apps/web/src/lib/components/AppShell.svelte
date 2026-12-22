@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { page } from '$app/stores';
 	import { authClient } from '$lib/auth-client';
 	import BottomBar from '$lib/components/BottomBar.svelte';
 
@@ -7,6 +8,21 @@
 
 	const sessionData = authClient.useSession();
 	const currentUser = $derived($sessionData.data?.user);
+
+	const navItems = [
+		{ label: 'Home', href: '/home', activeClass: 'text-white' },
+		{ label: 'Solo', href: '/solo', activeClass: 'text-purple-300' },
+		{ label: 'Multiplayer', href: '/multiplayer', activeClass: 'text-cyan-300' },
+		{ label: 'Guitar Studio', href: '/studio', activeClass: 'text-amber-300' },
+		{ label: 'Editor', href: '/level-creator', activeClass: 'text-yellow-300' },
+		{ label: 'Config', href: '/config', activeClass: 'text-gray-200' },
+		{ label: 'About', href: '/about', activeClass: 'text-cyan-200' }
+	];
+
+	function isActive(href: string): boolean {
+		const path = $page.url.pathname;
+		return path === href || path.startsWith(`${href}/`);
+	}
 </script>
 
 <div class="flex flex-col h-full min-h-screen relative bg-gray-900 text-gray-100">
@@ -18,20 +34,29 @@
 	<!-- Unified Bottom Bar -->
 	<BottomBar>
 		<!-- Left: Navigation -->
-		<div class="flex items-center gap-6">
+		<nav class="flex min-w-0 items-center gap-5" aria-label="Main">
 			<a
 				href="/home"
-				class="text-2xl font-black italic tracking-tighter text-transparent bg-clip-text bg-gradient-to-br from-purple-400 to-cyan-400 hover:scale-105 transition-transform"
+				class="shrink-0 text-2xl font-black italic tracking-tighter text-transparent bg-clip-text bg-gradient-to-br from-purple-400 to-cyan-400 hover:scale-105 transition-transform"
 			>
 				MUG
 			</a>
-			<a
-				href="/home"
-				class="font-bold text-gray-400 hover:text-white transition uppercase tracking-widest text-sm"
-			>
-				Home
-			</a>
-		</div>
+			<div class="flex min-w-0 items-center gap-4 overflow-x-auto">
+				{#each navItems as item}
+					<a
+						href={item.href}
+						aria-current={isActive(item.href) ? 'page' : undefined}
+						class="shrink-0 font-bold uppercase tracking-widest text-xs transition {isActive(
+							item.href
+						)
+							? item.activeClass
+							: 'text-gray-400 hover:text-white'}"
+					>
+						{item.label}
+					</a>
+				{/each}
+			</div>
+		</nav>
 
 		<!-- Right: Controls -->
 		<div class="flex items-center gap-6">

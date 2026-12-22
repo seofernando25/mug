@@ -8,19 +8,14 @@
 		"packages/*"
 	],
 	"scripts": {
+		"dev": "bun run scripts/dev.ts",
 		"dev:services": "bun run scripts/dev.ts",
-		"db:push": "bunx drizzle-kit push",
-		"db:studio": "bunx drizzle-kit studio",
+		"db:push": "bun run --cwd packages/db push",
+		"db:studio": "bun run --cwd packages/db studio",
 		"format:biome": "biome format --write .",
 		"format": "prettier --write .",
 		"lint:biome": "biome lint",
 		"lint": "prettier --check .",
-		"docker:up": "docker compose up -d",
-		"docker:up-no-frontend": "docker compose up -d db minio minio-init",
-		"docker:down": "docker compose down",
-		"docker:destroy": "docker compose down -v",
-		"docker:rebuild": "docker compose down -v && docker compose up -d --build",
-		"docker:restart-frontend": "docker compose -p mug restart frontend",
 		"auth:generate": "bunx --bun @better-auth/cli generate --config ./apps/web/src/lib/server/auth.ts --output ./apps/web/src/lib/server/db/auth-schema.ts -y"
 	},
 	"devDependencies": {

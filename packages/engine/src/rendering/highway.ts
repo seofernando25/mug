@@ -1,51 +1,36 @@
-import { Colors, GameplaySizingConstants } from './constants';
-import { type Application, Container, Graphics } from 'pixi.js';
-import { get, type Readable } from 'svelte/store';
+import { Container, Graphics } from 'pixi.js';
+import { DEFAULT_SKIN, type HighwayMetrics, type RenderSkin } from './contracts';
 import { LaneIllumination } from './LaneIllumination';
 
-const DEFAULT_RECEPTOR_AREA_HEIGHT_PROPORTION = 0.15;
-
-export function getHighwayMetrics(numLanes: number, canvasWidth: number, canvasHeight: number) {
-	const highwayWidthProportion = numLanes <= 4 ? 0.5 : numLanes <= 6 ? 0.6 : 0.75;
-	const totalHighwayWidth = canvasWidth * highwayWidthProportion;
-	const laneWidth = totalHighwayWidth / numLanes;
-	const receptorY = canvasHeight * (1 - DEFAULT_RECEPTOR_AREA_HEIGHT_PROPORTION);
-
-	return {
-		x: (canvasWidth - totalHighwayWidth) / 2,
-		y: 0,
-		width: totalHighwayWidth,
-		height: canvasHeight,
-		numLanes: numLanes,
-		laneWidth: laneWidth,
-		receptorYPosition: receptorY,
-		judgmentLineYPosition: receptorY - canvasHeight * 0.05
-	};
+export interface HighwayLayer {
+	container: Container;
+	mainRects: Graphics;
+	lines: Graphics;
+	laneIlluminations: LaneIllumination[];
+	redraw: (metrics: HighwayMetrics, skin?: RenderSkin) => void;
+	triggerLaneIllumination: (laneIndex: number, show: boolean) => void;
+	destroy: () => void;
 }
 
-export function drawHighway(
-	_app: Application,
+export function createHighway(
 	parentContainer: Container,
-	highwayMetrics: Readable<ReturnType<typeof getHighwayMetrics>>
-) {
+	initialMetrics: HighwayMetrics,
+	initialSkin: RenderSkin = DEFAULT_SKIN
+): HighwayLayer {
 	const highwayContainer = new Container();
-	const initialMetrics = get(highwayMetrics);
-	highwayContainer.x = initialMetrics.x;
-	highwayContainer.y = initialMetrics.y;
 	parentContainer.addChild(highwayContainer);
 
 	const mainRectsGraphics = new Graphics();
 	highwayContainer.addChild(mainRectsGraphics);
 
-	const metricsSnapshot = get(highwayMetrics);
 	const laneIlluminations: LaneIllumination[] = [];
-	for (let i = 0; i < metricsSnapshot.numLanes; i++) {
+	for (let i = 0; i < initialMetrics.numLanes; i++) {
 		const illumination = new LaneIllumination(
-			metricsSnapshot.laneWidth,
-			metricsSnapshot.height,
-			Colors.LANE_COLORS[i % Colors.LANE_COLORS.length]
+			initialMetrics.laneWidth,
+			initialMetrics.height,
+			initialSkin.laneColors[i % initialSkin.laneColors.length]
 		);
-		illumination.updatePosition(i * metricsSnapshot.laneWidth, 0);
+		illumination.updatePosition(i * initialMetrics.laneWidth, 0);
 		highwayContainer.addChildAt(illumination, 0);
 		laneIlluminations.push(illumination);
 	}
@@ -53,33 +38,41 @@ export function drawHighway(
 	const lineGraphics = new Graphics();
 	highwayContainer.addChild(lineGraphics);
 
-	function _drawInternal() {
-		mainRectsGraphics.clear();
-		const metrics = get(highwayMetrics);
+	let currentSkin = initialSkin;
+
+	function draw(metrics: HighwayMetrics, skin: RenderSkin): void {
 		highwayContainer.x = metrics.x;
 		highwayContainer.y = metrics.y;
 
+		mainRectsGraphics.clear();
 		for (let i = 0; i < metrics.numLanes; i++) {
 			mainRectsGraphics.rect(i * metrics.laneWidth, 0, metrics.laneWidth, metrics.height).fill({
-				color: Colors.LANE_BACKGROUNDS[i % Colors.LANE_BACKGROUNDS.length],
-				alpha: Colors.LANE_BACKGROUND_ALPHA
+				color: skin.laneBackgrounds[i % skin.laneBackgrounds.length],
+				alpha: skin.laneBackgroundAlpha
 			});
 		}
+
 		lineGraphics.clear();
 		for (let i = 0; i < metrics.numLanes + 1; i++) {
 			const xPos = i * metrics.laneWidth;
 			lineGraphics
 				.rect(
-					xPos - GameplaySizingConstants.HIGHWAY_LINE_THICKNESS / 2,
+					xPos - skin.highwayLineThickness / 2,
 					0,
-					GameplaySizingConstants.HIGHWAY_LINE_THICKNESS,
+					skin.highwayLineThickness,
 					metrics.height
 				)
-				.fill({ color: Colors.HIGHWAY_LINE });
+				.fill({ color: skin.highwayLineColor });
+		}
+
+		for (let i = 0; i < laneIlluminations.length; i++) {
+			const illumination = laneIlluminations[i];
+			illumination.resize(metrics.laneWidth, metrics.height);
+			illumination.updatePosition(i * metrics.laneWidth, 0);
 		}
 	}
 
-	_drawInternal();
+	draw(initialMetrics, currentSkin);
 
 	function triggerLaneIllumination(laneIndex: number, show: boolean): void {
 		if (laneIndex >= 0 && laneIndex < laneIlluminations.length) {
@@ -96,35 +89,15 @@ export function drawHighway(
 		container: highwayContainer,
 		mainRects: mainRectsGraphics,
 		lines: lineGraphics,
-		redraw: () => {
-			_drawInternal();
+		laneIlluminations,
+		redraw: (metrics: HighwayMetrics, skin?: RenderSkin) => {
+			if (skin) currentSkin = skin;
+			draw(metrics, currentSkin);
 		},
+		triggerLaneIllumination,
 		destroy: () => {
 			parentContainer.removeChild(highwayContainer);
 			highwayContainer.destroy({ children: true, texture: true });
-		},
-		laneIlluminations,
-		triggerLaneIllumination
+		}
 	};
-}
-
-export function drawHighwayLines(
-	lineGraphics: Graphics,
-	stageHeight: number,
-	lanes: number,
-	highwayX: number,
-	laneWidth: number
-) {
-	lineGraphics.clear();
-	for (let i = 0; i < lanes + 1; i++) {
-		const xPos = highwayX + i * laneWidth;
-		lineGraphics
-			.rect(
-				xPos - GameplaySizingConstants.HIGHWAY_LINE_THICKNESS / 2,
-				0,
-				GameplaySizingConstants.HIGHWAY_LINE_THICKNESS,
-				stageHeight
-			)
-			.fill({ color: Colors.HIGHWAY_LINE });
-	}
 }

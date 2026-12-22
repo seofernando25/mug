@@ -1,10 +1,20 @@
 import { gameSocket } from '$lib/network/socket';
 import { Preferences } from '@mug/common';
 import { masterVolume, musicVolume } from '$lib/stores/settingsStore';
+import { resolveTonePreset } from '$lib/stores/tonePresets';
 import type { ClientSong } from '$lib/types';
 import type { GameChart } from '$lib/types/game';
 import { get } from 'svelte/store';
-import { RhythmEngine, AudioClock, GameRenderer, WebAudioInstance } from '@mug/engine';
+import {
+	AudioClock,
+	Fretboard3DRenderer,
+	GameRenderer,
+	GuitarInputBus,
+	RhythmEngine,
+	ToneChain,
+	WebAudioInstance,
+	type IRenderer
+} from '@mug/engine';
 
 export type GamePhase = 'loading' | 'countdown' | 'playing' | 'finished' | 'summary';
 
@@ -58,7 +68,9 @@ export async function createGame(
 	if (chartData.hitObjects.length === 0) console.warn('[MUG] ⚠️ WARNING: Chart has 0 notes!');
 
 	// 1) Initialize modules
+	const gameMode = chartData.mode ?? 'vsrg';
 	const engine = new RhythmEngine(chartData.hitObjects, {
+		mode: gameMode,
 		timingWindows: {
 			perfect: Preferences.prefs.gameplay.perfectWindowMs ?? 30,
 			excellent: Preferences.prefs.gameplay.excellentWindowMs ?? 60,
@@ -77,23 +89,114 @@ export async function createGame(
 		throw new Error('Failed to load audio');
 	}
 
-	soundInstance.volume = get(masterVolume) * get(musicVolume);
+	let guitarBus: GuitarInputBus | null = null;
+	let toneChain: ToneChain | null = null;
+	let unsubPitch: (() => void) | null = null;
+
+	let currentMasterVol = get(masterVolume);
+	let currentMusicVol = get(musicVolume);
+	let currentGuitarVol = 0.9;
+	let musicMuted = false;
+	let guitarMuted = false;
+	let masterMuted = false;
+
+	function applyVolumes() {
+		const m = masterMuted ? 0 : currentMasterVol;
+		if (soundInstance) {
+			soundInstance.volume = musicMuted ? 0 : m * currentMusicVol;
+		}
+		if (guitarBus) {
+			const g = guitarMuted ? 0 : m * currentGuitarVol;
+			guitarBus.setMonitorVolume(g);
+			guitarBus.setMonitorEnabled(g > 0.001);
+		}
+	}
+
+	applyVolumes();
 
 	// Subscribe to volume changes and update audio in real-time
 	const masterVolumeUnsubscribe = masterVolume.subscribe((masterVol) => {
-		if (soundInstance) soundInstance.volume = masterVol * get(musicVolume);
+		currentMasterVol = masterVol;
+		applyVolumes();
 	});
 	const musicVolumeUnsubscribe = musicVolume.subscribe((musicVol) => {
-		if (soundInstance) soundInstance.volume = get(masterVolume) * musicVol;
+		currentMusicVol = musicVol;
+		applyVolumes();
 	});
 
 	const clock = new AudioClock(soundInstance);
-	const renderer = new GameRenderer({
-		container: container,
-		lanes: chartData.lanes ?? 4,
-		scrollSpeed: chartData.noteScrollSpeed ?? 1
-	});
+	const guitarPrefs = Preferences.prefs.guitar;
+	const renderer: IRenderer & { handleResize: (songTimeMs?: number) => void } =
+		gameMode === 'guitar'
+			? new Fretboard3DRenderer({
+					container,
+					lanes: chartData.lanes ?? 6,
+					scrollSpeed: chartData.noteScrollSpeed ?? 1,
+					handedness: guitarPrefs?.handedness ?? 'right'
+				})
+			: new GameRenderer({
+					container,
+					lanes: chartData.lanes ?? 4,
+					scrollSpeed: chartData.noteScrollSpeed ?? 1
+				});
 	await renderer.init();
+
+	if (gameMode === 'guitar' && typeof navigator !== 'undefined' && navigator.mediaDevices) {
+		guitarBus = new GuitarInputBus();
+		guitarBus
+			.start({
+				deviceId: guitarPrefs?.inputDeviceId ?? null,
+				inputGain: guitarPrefs?.inputGain ?? 1.0,
+				noiseGateThreshold: guitarPrefs?.noiseGateThreshold ?? 0.012,
+				referencePitchHz: guitarPrefs?.referencePitchHz ?? 440,
+				monitorEnabled: guitarPrefs?.monitorEnabled ?? false,
+				audioContext
+			})
+			.then(() => {
+				if (!guitarBus) return;
+				applyVolumes();
+				const activePreset = resolveTonePreset(
+					guitarPrefs?.activeTonePresetId ?? 'crystal_twin_clean'
+				);
+				toneChain = new ToneChain(audioContext, activePreset);
+				guitarBus.connectFxProcessor(toneChain.input, toneChain.output);
+
+				unsubPitch = guitarBus.onPitchFrame((frame) => {
+					if (isPaused || phase !== 'playing') return;
+					const events = engine.processInput({
+						kind: 'pitch_frame',
+						midiNotes: frame.midiNotes,
+						clarity: frame.clarity,
+						rms: frame.rms,
+						timeMs: clock.currentTimeMs
+					});
+					for (const e of events) {
+						if (e.type === 'hit' && e.judgment) {
+							callbacks.onNoteHit({ id: e.noteId, lane: e.lane }, e.judgment);
+							renderer.showJudgment(e.lane, e.judgment);
+							renderer.flashLane(e.lane);
+							callbacks.onScoreUpdate(
+								engine.state.score,
+								engine.state.combo,
+								engine.state.maxCombo
+							);
+							if (gameSocket) {
+								gameSocket.send('score_update', {
+									score: engine.state.score,
+									combo: engine.state.combo,
+									maxCombo: engine.state.maxCombo,
+									noteId: e.noteId,
+									judgment: e.judgment
+								});
+							}
+						}
+					}
+				});
+			})
+			.catch((err) => {
+				console.warn('[MUG] Mic pitch detection unavailable, using keyboard fallback:', err);
+			});
+	}
 
 	// Calculate last note time once
 	let lastNoteTime = 0;
@@ -115,6 +218,8 @@ export async function createGame(
 	let started = false;
 	let audioFinished = false;
 	let leadInEndTime = 0;
+	let practiceLoopStartMs: number | null = null;
+	let practiceLoopEndMs: number | null = null;
 
 	function setPhase(p: GamePhase) {
 		phase = p;
@@ -152,7 +257,20 @@ export async function createGame(
 				});
 			}
 		} else if (phase === 'playing') {
-			const time = clock.currentTimeMs;
+			let time = clock.currentTimeMs;
+
+			// Practice Mode auto-looping: seamlessly jump back to loop start & reset looped notes
+			if (
+				practiceLoopStartMs !== null &&
+				practiceLoopEndMs !== null &&
+				practiceLoopEndMs > practiceLoopStartMs + 500 &&
+				time >= practiceLoopEndMs
+			) {
+				clock.seek(practiceLoopStartMs);
+				engine.resetForSeek(practiceLoopStartMs);
+				time = practiceLoopStartMs;
+			}
+
 			const events = engine.update(time);
 
 			for (const e of events) {
@@ -184,8 +302,17 @@ export async function createGame(
 			renderer.render(engine.state, time);
 
 			if (audioFinished) {
-				endGame();
-				return;
+				if (practiceLoopStartMs !== null && practiceLoopEndMs !== null) {
+					audioFinished = false;
+					clock.seek(practiceLoopStartMs);
+					engine.resetForSeek(practiceLoopStartMs);
+					clock.play(() => {
+						audioFinished = true;
+					});
+				} else {
+					endGame();
+					return;
+				}
 			}
 
 			const audioDurationMs = (soundInstance?.duration ?? 0) * 1000;
@@ -201,11 +328,11 @@ export async function createGame(
 	}
 
 	// 4) Input
-	function handleKeyPress(key: string) {
+	function handleLanePress(lane: number) {
 		if (isPaused || phase !== 'playing') return;
-		const lane = Preferences.prefs.gameplay.keybindings.indexOf(key.toLowerCase());
-		if (lane === -1) return;
+		if (lane < 0 || lane >= (chartData.lanes ?? 4)) return;
 
+		renderer.setLanePressed(lane, true);
 		renderer.flashLane(lane);
 		const result = engine.submitInput(lane, clock.currentTimeMs);
 		if (result && result.type === 'hit' && result.judgment) {
@@ -224,11 +351,34 @@ export async function createGame(
 		}
 	}
 
-	function handleKeyRelease(key: string) {
+	function handleLaneRelease(lane: number) {
+		if (lane < 0 || lane >= (chartData.lanes ?? 4)) return;
+		renderer.setLanePressed(lane, false);
 		if (phase !== 'playing') return;
-		const lane = Preferences.prefs.gameplay.keybindings.indexOf(key.toLowerCase());
+		engine.releaseInput(lane, clock.currentTimeMs);
+	}
+
+	const GUITAR_FALLBACK_KEYS = ['1', '2', '3', '4', '5', '6'];
+
+	function resolveKeyToLane(key: string): number {
+		const lower = key.toLowerCase();
+		if (gameMode === 'guitar') {
+			return GUITAR_FALLBACK_KEYS.indexOf(lower);
+		}
+		return Preferences.prefs.gameplay.keybindings.indexOf(lower);
+	}
+
+	function handleKeyPress(key: string) {
+		if (isPaused || phase !== 'playing') return;
+		const lane = resolveKeyToLane(key);
+		if (lane === -1) return;
+		handleLanePress(lane);
+	}
+
+	function handleKeyRelease(key: string) {
+		const lane = resolveKeyToLane(key);
 		if (lane !== -1) {
-			engine.releaseInput(lane, clock.currentTimeMs);
+			handleLaneRelease(lane);
 		}
 	}
 
@@ -288,6 +438,8 @@ export async function createGame(
 				leadInEndTime = performance.now() + countdownCount * 1000;
 			}
 		},
+		handleLanePress,
+		handleLaneRelease,
 		handleKeyPress,
 		handleKeyRelease,
 		beginGameplaySequence: () => {
@@ -312,6 +464,9 @@ export async function createGame(
 		cleanup: () => {
 			cancelAnimationFrame(rafId);
 			if (countdownTimer) clearInterval(countdownTimer);
+			unsubPitch?.();
+			toneChain?.dispose();
+			guitarBus?.stop();
 			// Unsubscribe from volume changes
 			masterVolumeUnsubscribe();
 			musicVolumeUnsubscribe();
@@ -322,10 +477,52 @@ export async function createGame(
 			}
 		},
 		handleResize: () => renderer.handleResize(clock.currentTimeMs),
-		getHighwayMetrics: () => {
-			const metrics = get(renderer.highwayMetricsStore);
-			return metrics;
+		getHighwayMetrics: () => renderer.getMetrics(),
+		seekTo: (timeMs: number) => {
+			if (phase === 'countdown') {
+				setPhase('playing');
+				clock.seek(timeMs);
+				engine.resetForSeek(timeMs);
+				if (!isPaused) {
+					clock.play(() => {
+						audioFinished = true;
+					});
+				}
+			} else {
+				clock.seek(timeMs);
+				engine.resetForSeek(timeMs);
+			}
+			callbacks.onTimeUpdate?.(timeMs);
+			renderer.render(engine.state, timeMs);
 		},
+		setPracticeLoop: (startMs: number | null, endMs: number | null) => {
+			practiceLoopStartMs = startMs;
+			practiceLoopEndMs = endMs;
+		},
+		setPlaybackRate: (rate: number) => {
+			if (soundInstance) soundInstance.playbackRate = rate;
+		},
+		setMixerState: (opts: {
+			musicVol?: number;
+			guitarVol?: number;
+			masterVol?: number;
+			musicMuted?: boolean;
+			guitarMuted?: boolean;
+			masterMuted?: boolean;
+			autoNormalize?: boolean;
+		}) => {
+			if (opts.musicVol !== undefined) currentMusicVol = opts.musicVol;
+			if (opts.guitarVol !== undefined) currentGuitarVol = opts.guitarVol;
+			if (opts.masterVol !== undefined) currentMasterVol = opts.masterVol;
+			if (opts.musicMuted !== undefined) musicMuted = opts.musicMuted;
+			if (opts.guitarMuted !== undefined) guitarMuted = opts.guitarMuted;
+			if (opts.masterMuted !== undefined) masterMuted = opts.masterMuted;
+			if (opts.autoNormalize !== undefined && soundInstance) {
+				soundInstance.autoNormalize = opts.autoNormalize;
+			}
+			applyVolumes();
+		},
+		getNormalizationDb: () => soundInstance?.normalizationDb ?? 0,
 		...(isTestEnv && {
 			__setPhaseForTest: (p: GamePhase) => {
 				phase = p;

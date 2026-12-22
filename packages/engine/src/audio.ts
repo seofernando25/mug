@@ -49,9 +49,49 @@ export interface AudioInstance {
 	volume: number;
 
 	/**
+	 * Playback rate multiplier (e.g. 0.5 to 1.0 for Practice Mode).
+	 */
+	playbackRate?: number;
+
+	/**
 	 * Cleanup resources.
 	 */
 	destroy(): void;
+}
+
+/**
+ * Computes a static ReplayGain-style RMS normalization multiplier for an AudioBuffer
+ * targeting ~-14 dBFS RMS while strictly preventing clipping (peak <= 0.96).
+ * Preserves 100% of original dynamic range and transients (zero compression).
+ */
+export function computeReplayGainFactor(buffer: AudioBuffer, targetRms = 0.2): number {
+	const channels = buffer.numberOfChannels;
+	const length = buffer.length;
+	if (channels === 0 || length === 0) return 1.0;
+
+	// Sample every 16th frame for fast (<2ms) integrated loudness analysis
+	const stride = 16;
+	let sumSq = 0;
+	let count = 0;
+	let peak = 0;
+	for (let ch = 0; ch < channels; ch++) {
+		const data = buffer.getChannelData(ch);
+		for (let i = 0; i < length; i += stride) {
+			const s = data[i];
+			const a = Math.abs(s);
+			if (a > peak) peak = a;
+			// Ignore near-silence so quiet intros don't skew integrated RMS
+			if (a > 0.01) {
+				sumSq += s * s;
+				count++;
+			}
+		}
+	}
+	if (count === 0 || peak < 1e-4) return 1.0;
+	const rms = Math.sqrt(sumSq / count);
+	const rawGain = targetRms / Math.max(0.015, rms);
+	const peakSafeMax = 0.96 / peak;
+	return Math.max(0.35, Math.min(2.2, rawGain, peakSafeMax));
 }
 
 /**
@@ -62,17 +102,27 @@ export class WebAudioInstance implements AudioInstance {
 	private buffer: AudioBuffer;
 	private source: AudioBufferSourceNode | null = null;
 	private gainNode: GainNode;
-	private startTime: number = 0;
+	private startContextTime: number = 0;
+	private startOffsetSec: number = 0;
 	private pausedAt: number = 0;
 	private _isPlaying: boolean = false;
 	private _volume: number = 1.0;
+	private _playbackRate: number = 1.0;
+	private _autoNormalize: boolean = true;
+	private readonly replayGainFactor: number;
 	private onCompleteCallback?: () => void;
 
 	constructor(audioContext: AudioContext, buffer: AudioBuffer) {
 		this.audioContext = audioContext;
 		this.buffer = buffer;
+		this.replayGainFactor = computeReplayGainFactor(buffer);
 		this.gainNode = this.audioContext.createGain();
+		this.gainNode.gain.value = this.effectiveGain();
 		this.gainNode.connect(this.audioContext.destination);
+	}
+
+	private effectiveGain(): number {
+		return this._volume * (this._autoNormalize ? this.replayGainFactor : 1.0);
 	}
 
 	static async fromUrl(audioContext: AudioContext, url: string): Promise<WebAudioInstance> {
@@ -88,6 +138,7 @@ export class WebAudioInstance implements AudioInstance {
 		this.onCompleteCallback = onComplete;
 		this.source = this.audioContext.createBufferSource();
 		this.source.buffer = this.buffer;
+		this.source.playbackRate.value = this._playbackRate;
 		this.source.connect(this.gainNode);
 
 		this.source.onended = () => {
@@ -99,13 +150,14 @@ export class WebAudioInstance implements AudioInstance {
 
 		const offset = this.pausedAt;
 		this.source.start(0, offset);
-		this.startTime = this.audioContext.currentTime - offset;
+		this.startContextTime = this.audioContext.currentTime;
+		this.startOffsetSec = offset;
 		this._isPlaying = true;
 	}
 
 	pause(): void {
 		if (!this._isPlaying) return;
-		this.pausedAt = this.audioContext.currentTime - this.startTime;
+		this.pausedAt = this.currentTime;
 		this.stopSource();
 	}
 
@@ -116,6 +168,7 @@ export class WebAudioInstance implements AudioInstance {
 
 	stop(): void {
 		this.pausedAt = 0;
+		this.startOffsetSec = 0;
 		this.stopSource();
 	}
 
@@ -123,6 +176,7 @@ export class WebAudioInstance implements AudioInstance {
 		const wasPlaying = this._isPlaying;
 		this.stopSource();
 		this.pausedAt = Math.max(0, Math.min(timeSeconds, this.duration));
+		this.startOffsetSec = this.pausedAt;
 		if (wasPlaying) {
 			this.play(this.onCompleteCallback);
 		}
@@ -144,7 +198,8 @@ export class WebAudioInstance implements AudioInstance {
 
 	get currentTime(): number {
 		if (this._isPlaying) {
-			return this.audioContext.currentTime - this.startTime;
+			const elapsed = (this.audioContext.currentTime - this.startContextTime) * this._playbackRate;
+			return Math.min(this.duration, this.startOffsetSec + elapsed);
 		}
 		return this.pausedAt;
 	}
@@ -162,8 +217,38 @@ export class WebAudioInstance implements AudioInstance {
 	}
 
 	set volume(value: number) {
-		this._volume = value;
-		this.gainNode.gain.setTargetAtTime(value, this.audioContext.currentTime, 0.01);
+		this._volume = Math.max(0, Math.min(1.5, value));
+		this.gainNode.gain.setTargetAtTime(this.effectiveGain(), this.audioContext.currentTime, 0.01);
+	}
+
+	get autoNormalize(): boolean {
+		return this._autoNormalize;
+	}
+
+	set autoNormalize(enabled: boolean) {
+		this._autoNormalize = enabled;
+		this.gainNode.gain.setTargetAtTime(this.effectiveGain(), this.audioContext.currentTime, 0.015);
+	}
+
+	get normalizationDb(): number {
+		return 20 * Math.log10(Math.max(1e-4, this.replayGainFactor));
+	}
+
+	get playbackRate(): number {
+		return this._playbackRate;
+	}
+
+	set playbackRate(rate: number) {
+		const clamped = Math.max(0.4, Math.min(1.25, rate));
+		if (this._isPlaying) {
+			const nowSongTime = this.currentTime;
+			this.startOffsetSec = nowSongTime;
+			this.startContextTime = this.audioContext.currentTime;
+		}
+		this._playbackRate = clamped;
+		if (this.source) {
+			this.source.playbackRate.setValueAtTime(clamped, this.audioContext.currentTime);
+		}
 	}
 
 	destroy(): void {

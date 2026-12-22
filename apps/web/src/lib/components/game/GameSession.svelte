@@ -7,8 +7,12 @@
 	import ScreenPulse from '$lib/components/ScreenPulse.svelte';
 	import SummaryScreen from '$lib/components/SummaryScreen.svelte';
 	import ScoreDisplay from '$lib/components/ScoreDisplay.svelte';
+	import HardwareMixer from '$lib/components/game/HardwareMixer.svelte';
+	import SectionDifficultyBar from '$lib/components/game/SectionDifficultyBar.svelte';
 	import { createGame, type GamePhase } from '$lib/game/game.client.js';
 	import MultiplayerLeaderboard from '$lib/components/game/MultiplayerLeaderboard.svelte';
+	import { masterVolume, musicVolume } from '$lib/stores/settingsStore';
+	import { get } from 'svelte/store';
 	import {
 		socketStatus,
 		gameSocket,
@@ -47,18 +51,118 @@
 	let songDurationMsStore = $state<number>(0);
 	let gameKey = $state(0); // Used to force-remount canvas on retry
 
+	// Practice Mode (Riff Repeater) & Skeuomorphic Hardware Mixer state
+	let practiceMode = $state(false);
+	let loopStartMs = $state<number | null>(null);
+	let loopEndMs = $state<number | null>(null);
+	let playbackRate = $state(1.0);
+
+	let showMixer = $state(false);
+	let mixerMusicVol = $state(get(musicVolume));
+	let mixerGuitarVol = $state(0.9);
+	let mixerMasterVol = $state(get(masterVolume));
+	let mixerMusicMuted = $state(false);
+	let mixerGuitarMuted = $state(false);
+	let mixerMasterMuted = $state(false);
+	let autoNormalize = $state(true);
+	let normDb = $state(0);
+
+	const isGuitarMode = $derived((chartData?.mode ?? 'vsrg') === 'guitar');
+
+	// Synced lyrics lines (Rocksmith top-left style)
+	const lyricsList = $derived<Array<{ time: number; text: string }>>(
+		Array.isArray(chartData?.lyrics) ? chartData.lyrics : []
+	);
+	const activeLyricIdx = $derived.by(() => {
+		if (lyricsList.length === 0) return -1;
+		let idx = -1;
+		for (let i = 0; i < lyricsList.length; i++) {
+			if (lyricsList[i].time <= currentSongTimeMsStore) idx = i;
+			else break;
+		}
+		return idx;
+	});
+
+	function togglePracticeMode() {
+		if (isMultiplayer || !gameInstance) return;
+		if (gamePhaseStore !== 'playing' && gamePhaseStore !== 'countdown') return;
+		practiceMode = !practiceMode;
+		if (practiceMode) {
+			gameInstance.pauseGame();
+			isPausedStore = true;
+		} else {
+			loopStartMs = null;
+			loopEndMs = null;
+			playbackRate = 1.0;
+			gameInstance.setPracticeLoop(null, null);
+			gameInstance.setPlaybackRate(1.0);
+			gameInstance.resumeGame();
+			isPausedStore = false;
+		}
+	}
+
+	function syncMixer() {
+		gameInstance?.setMixerState({
+			musicVol: mixerMusicVol,
+			guitarVol: mixerGuitarVol,
+			masterVol: mixerMasterVol,
+			musicMuted: mixerMusicMuted,
+			guitarMuted: mixerGuitarMuted,
+			masterMuted: mixerMasterMuted,
+			autoNormalize
+		});
+	}
+
 	let canvasElementContainer: HTMLDivElement;
 	let pixiContainer = $state<HTMLDivElement>();
 	let screenPulseComponent: ScreenPulse;
 
 	let gameInstance: Awaited<ReturnType<typeof createGame>> | null = null;
+	const activePointers = new Map<number, number>();
+
+	function getLaneFromPointer(clientX: number): number {
+		if (!pixiContainer || !gameInstance) return -1;
+		const rect = pixiContainer.getBoundingClientRect();
+		const metrics = gameInstance.getHighwayMetrics();
+		const relX = clientX - rect.left - metrics.x;
+		if (relX < 0 || relX >= metrics.width) return -1;
+		const lane = Math.floor(relX / metrics.laneWidth);
+		return lane >= 0 && lane < metrics.numLanes ? lane : -1;
+	}
+
+	function handlePointerDown(event: PointerEvent) {
+		if (gamePhaseStore !== 'playing' || isPausedStore || !gameInstance) return;
+		const lane = getLaneFromPointer(event.clientX);
+		if (lane === -1) return;
+		activePointers.set(event.pointerId, lane);
+		gameInstance.handleLanePress(lane);
+	}
+
+	function handlePointerRelease(event: PointerEvent) {
+		const lane = activePointers.get(event.pointerId);
+		if (lane === undefined) return;
+		activePointers.delete(event.pointerId);
+		gameInstance?.handleLaneRelease(lane);
+	}
+
+	$effect(() => {
+		const el = pixiContainer;
+		if (!el) return;
+		const observer = new ResizeObserver(() => {
+			gameInstance?.handleResize();
+		});
+		observer.observe(el);
+		return () => {
+			observer.disconnect();
+		};
+	});
 
 	// --- UI derived states ---
 	const showCountdownOverlay = $derived(gamePhaseStore === 'countdown');
 	const showFinishOverlay = $derived(gamePhaseStore === 'finished');
 	const showSummaryScreen = $derived(!suppressSummaryScreen && gamePhaseStore === 'summary');
 	const showPauseScreen = $derived(
-		isPausedStore && gamePhaseStore !== 'summary' && gamePhaseStore !== 'finished'
+		isPausedStore && !practiceMode && gamePhaseStore !== 'summary' && gamePhaseStore !== 'finished'
 	);
 	const showLevitatingTextOverlay = $derived(
 		gamePhaseStore === 'playing' || gamePhaseStore === 'countdown'
@@ -78,6 +182,16 @@
 			if (gamePhaseStore === 'summary' || gamePhaseStore === 'finished') return;
 
 			if (event.key === 'Escape' && canPause) {
+				if (practiceMode) {
+					togglePracticeMode();
+					event.preventDefault();
+					return;
+				}
+				if (showMixer) {
+					showMixer = false;
+					event.preventDefault();
+					return;
+				}
 				if (isPausedStore && gameInstance) {
 					gameInstance.resumeGame();
 					isPausedStore = false;
@@ -91,6 +205,25 @@
 				event.preventDefault();
 				return;
 			}
+
+			// SPACE toggles Rocksmith-style Practice Mode / Riff Repeater (Solo mode)
+			if (event.code === 'Space' && !isMultiplayer && canPause) {
+				if (gamePhaseStore === 'playing' || gamePhaseStore === 'countdown') {
+					event.preventDefault();
+					togglePracticeMode();
+					return;
+				}
+			}
+
+			// M toggles the skeuomorphic hardware mixer console
+			if ((event.key === 'm' || event.key === 'M') && !event.ctrlKey && !event.metaKey) {
+				if (gamePhaseStore === 'playing' || gamePhaseStore === 'countdown') {
+					showMixer = !showMixer;
+					event.preventDefault();
+					return;
+				}
+			}
+
 			if (!gameInstance || isPausedStore || gamePhaseStore !== 'playing') return;
 			gameInstance.handleKeyPress(event.key.toLowerCase());
 		};
@@ -255,6 +388,8 @@
 				}
 
 				gameInstance = instance;
+				normDb = instance.getNormalizationDb();
+				syncMixer();
 				console.log('[GameSession] Game instance created');
 
 				if (!isMultiplayer) {
@@ -344,7 +479,14 @@
 >
 	<!-- PixiJS Container - Recreated on retry -->
 	{#key gameKey}
-		<div bind:this={pixiContainer} class="absolute inset-0"></div>
+		<div
+			bind:this={pixiContainer}
+			class="absolute inset-0 touch-none select-none"
+			onpointerdown={handlePointerDown}
+			onpointerup={handlePointerRelease}
+			onpointercancel={handlePointerRelease}
+			onpointerleave={handlePointerRelease}
+		></div>
 	{/key}
 
 	<ScreenPulse bind:this={screenPulseComponent} />
@@ -390,13 +532,132 @@
 	{/if}
 
 	{#if showLevitatingTextOverlay}
-		<LevitatingTextOverlay
-			title={songData.title}
-			artist={songData.artist}
-			difficultyName={chartData.difficultyName}
-			bpm={songData.bpm}
-			songTimeMs={currentSongTimeMsStore}
+		<!-- In VSRG mode keep LevitatingTextOverlay; in Guitar Mode keep the stage Rocksmith-clean (zero redundant song cards or overlapping bottom timestamps!) -->
+		{#if !isGuitarMode}
+			<LevitatingTextOverlay
+				title={songData.title}
+				artist={songData.artist}
+				difficultyName={chartData.difficultyName}
+				bpm={songData.bpm}
+				songTimeMs={currentSongTimeMsStore}
+				durationMs={songDurationMsStore}
+			/>
+		{/if}
+
+		<!-- Rocksmith+ Top Section Density / Difficulty Bar + Practice Mode (SPACE) -->
+		<SectionDifficultyBar
+			hitObjects={chartData.hitObjects ?? []}
 			durationMs={songDurationMsStore}
+			currentTimeMs={currentSongTimeMsStore}
+			{practiceMode}
+			{loopStartMs}
+			{loopEndMs}
+			{playbackRate}
+			isPaused={isPausedStore}
+			onSelectLoop={(s, e) => {
+				loopStartMs = s;
+				loopEndMs = e;
+				gameInstance?.setPracticeLoop(s, e);
+			}}
+			onSeek={(ms) => {
+				gameInstance?.seekTo(ms);
+			}}
+			onPlaybackRateChange={(r) => {
+				playbackRate = r;
+				gameInstance?.setPlaybackRate(r);
+			}}
+			onTogglePractice={togglePracticeMode}
+			onTogglePause={() => {
+				if (!gameInstance) return;
+				if (isPausedStore) {
+					gameInstance.resumeGame();
+					isPausedStore = false;
+				} else {
+					gameInstance.pauseGame();
+					isPausedStore = true;
+				}
+			}}
+		/>
+
+		<!-- Top-Left Synced Lyrics Overlay (Clean Rocksmith Style, unobstructed) -->
+		{#if lyricsList.length > 0 && activeLyricIdx >= 0}
+			<div
+				class="pointer-events-none fixed left-8 top-20 z-20 max-w-xl select-none"
+				style="text-shadow: 0 3px 16px rgba(0,0,0,0.95);"
+			>
+				<div class="text-2xl font-extrabold tracking-tight text-white">
+					{lyricsList[activeLyricIdx].text}
+				</div>
+				{#if lyricsList[activeLyricIdx + 1]}
+					<div class="mt-0.5 text-lg font-semibold text-white/45">
+						{lyricsList[activeLyricIdx + 1].text}
+					</div>
+				{/if}
+			</div>
+		{/if}
+
+		<!-- Compact Clean Right-Side HUD (Zero overlap with top bar or fret numbers) -->
+		<div class="fixed right-5 top-16 z-30 flex items-center gap-3">
+			{#if isGuitarMode}
+				<div class="text-right font-mono leading-none" style="text-shadow: 0 2px 10px rgba(0,0,0,0.9);">
+					<div class="text-[9px] font-bold tracking-[0.2em] text-zinc-400">SCORE</div>
+					<div class="text-xl font-black tabular-nums text-white">
+						{currentScoreStore.toLocaleString()}
+					</div>
+				</div>
+			{/if}
+			<button
+				type="button"
+				onclick={() => (showMixer = !showMixer)}
+				class="flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#12151d]/85 px-2.5 py-1.5 font-mono text-[10px] font-extrabold uppercase tracking-[0.14em] text-zinc-200 shadow-[0_3px_0_#07080c] backdrop-blur transition hover:text-white active:translate-y-[1px]"
+			>
+				<span class="h-1.5 w-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_#fbbf24]"></span>
+				MIX [M]
+			</button>
+		</div>
+	{/if}
+
+	{#if showMixer}
+		<HardwareMixer
+			musicVol={mixerMusicVol}
+			guitarVol={mixerGuitarVol}
+			masterVol={mixerMasterVol}
+			musicMuted={mixerMusicMuted}
+			guitarMuted={mixerGuitarMuted}
+			masterMuted={mixerMasterMuted}
+			{autoNormalize}
+			{normDb}
+			onMusicVol={(v) => {
+				mixerMusicVol = v;
+				musicVolume.set(v);
+				syncMixer();
+			}}
+			onGuitarVol={(v) => {
+				mixerGuitarVol = v;
+				syncMixer();
+			}}
+			onMasterVol={(v) => {
+				mixerMasterVol = v;
+				masterVolume.set(v);
+				syncMixer();
+			}}
+			onToggleMusicMute={() => {
+				mixerMusicMuted = !mixerMusicMuted;
+				syncMixer();
+			}}
+			onToggleGuitarMute={() => {
+				mixerGuitarMuted = !mixerGuitarMuted;
+				syncMixer();
+			}}
+			onToggleMasterMute={() => {
+				mixerMasterMuted = !mixerMasterMuted;
+				syncMixer();
+			}}
+			onToggleAutoNorm={() => {
+				autoNormalize = !autoNormalize;
+				syncMixer();
+			}}
+			onClose={() => (showMixer = false)}
 		/>
 	{/if}
 
@@ -404,7 +665,9 @@
 		<ComboMeter combo={currentComboStore} />
 	{/if}
 
-	<ScoreDisplay score={currentScoreStore} />
+	{#if !isGuitarMode}
+		<ScoreDisplay score={currentScoreStore} />
+	{/if}
 
 	{#if showMultiplayerLeaderboard && $socketStatus === 'connected'}
 		<MultiplayerLeaderboard />
@@ -427,6 +690,11 @@
 		align-items: center;
 		position: relative;
 		z-index: 0;
+		background:
+			radial-gradient(ellipse at 50% 18%, rgba(34, 211, 238, 0.14) 0%, transparent 55%),
+			radial-gradient(ellipse at 14% 72%, rgba(255, 85, 0, 0.14) 0%, transparent 45%),
+			radial-gradient(ellipse at 86% 72%, rgba(255, 85, 0, 0.14) 0%, transparent 45%),
+			linear-gradient(180deg, #0b0f18 0%, #070a10 60%, #040508 100%);
 		background-size: cover;
 		background-position: center center;
 		background-repeat: no-repeat;

@@ -8,15 +8,35 @@
 	import BottomBar from '$lib/components/BottomBar.svelte';
 	import type { SongListItem } from './types';
 	import { masterVolume, musicVolume } from '$lib/stores/settingsStore';
+	import { Preferences } from '@mug/common';
+	import { getAllTonePresets } from '$lib/stores/tonePresets';
+	import { updateGuitarPrefs } from '$lib/stores/guitarRig';
 
 	let allSongs = $state<SongListItem[]>([]);
 	let currentError = $state<string | null>(null);
 	let isLoadingSongs = $state(true);
+	let isImporting = $state(false);
+	let importMessage = $state<string | null>(null);
 
 	let searchTerm = $state('');
 	let selectedSongId = $state<string | null>(null);
 	let selectedDifficulty = $state<string>('');
 	let audioElement = $state<HTMLAudioElement | undefined>();
+
+	// Guitar Rig bar: tone preset and live monitoring, saved to Preferences.prefs.guitar.
+	let rigPresetId = $state('');
+	let rigMonitorEnabled = $state(false);
+	const rigPresets = getAllTonePresets();
+
+	function setRigPreset(id: string) {
+		rigPresetId = id;
+		updateGuitarPrefs({ activeTonePresetId: id });
+	}
+
+	function toggleRigMonitor() {
+		rigMonitorEnabled = !rigMonitorEnabled;
+		updateGuitarPrefs({ monitorEnabled: rigMonitorEnabled });
+	}
 
 	const selectedSong = $derived(allSongs.find((song) => song.id === selectedSongId));
 
@@ -79,6 +99,10 @@
 	});
 
 	onMount(async () => {
+		Preferences.load();
+		rigPresetId = Preferences.prefs.guitar.activeTonePresetId;
+		rigMonitorEnabled = Preferences.prefs.guitar.monitorEnabled;
+
 		isLoadingSongs = true;
 		try {
 			const response = await orpcClient.song.list({});
@@ -117,6 +141,33 @@
 
 	function handleSearchChange(term: string) {
 		searchTerm = term;
+	}
+
+	async function handleImportZip(e: Event) {
+		const input = e.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		if (!file) return;
+		isImporting = true;
+		importMessage = `Importing "${file.name}"...`;
+		currentError = null;
+		try {
+			const res = await orpcClient.song.install({ file });
+			const listRes = await orpcClient.song.list({});
+			allSongs = listRes.items;
+			const newlyAdded = allSongs.find((s) => s.id === res.songId);
+			if (newlyAdded) {
+				selectedSongId = newlyAdded.id;
+				selectedDifficulty = newlyAdded.difficulties?.[0] ?? '';
+			}
+			importMessage = `Imported "${res.title}"!`;
+			setTimeout(() => (importMessage = null), 3500);
+		} catch (err) {
+			currentError = err instanceof Error ? err.message : 'Failed to import song archive';
+			importMessage = null;
+		} finally {
+			isImporting = false;
+			input.value = '';
+		}
 	}
 </script>
 
@@ -195,6 +246,51 @@
 			>
 				BACK
 			</button>
+
+			<div class="flex items-center gap-3 rounded-lg border border-white/10 bg-white/5 px-3 py-2">
+				<span class="text-[10px] font-black uppercase tracking-widest text-amber-400/90">Rig</span>
+				<select
+					aria-label="Tone preset"
+					value={rigPresetId}
+					onchange={(e) => setRigPreset((e.currentTarget as HTMLSelectElement).value)}
+					class="max-w-44 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-white"
+				>
+					{#each rigPresets as preset}
+						<option value={preset.id}>{preset.name}</option>
+					{/each}
+				</select>
+				<a
+					href="/studio?tab=tuner"
+					class="text-[11px] font-bold uppercase tracking-widest text-emerald-300 hover:text-emerald-200"
+				>
+					Tune
+				</a>
+				<button
+					type="button"
+					onclick={toggleRigMonitor}
+					class="rounded border px-2 py-1 text-[11px] font-bold uppercase tracking-widest transition {rigMonitorEnabled
+						? 'border-amber-500 bg-amber-500/20 text-amber-300'
+						: 'border-zinc-700 text-zinc-400'}"
+				>
+					Monitor {rigMonitorEnabled ? 'ON' : 'OFF'}
+				</button>
+				<label
+					class="cursor-pointer rounded border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-bold uppercase tracking-widest text-cyan-200 transition hover:bg-cyan-500/25"
+				>
+					{isImporting ? 'Importing...' : '+ Import .zip'}
+					<input
+						type="file"
+						accept=".zip,.musicxml,.xml,.mxl,.osz,.mug"
+						disabled={isImporting}
+						onchange={handleImportZip}
+						class="hidden"
+					/>
+				</label>
+			</div>
+
+			{#if importMessage}
+				<span class="text-xs font-bold text-emerald-300">{importMessage}</span>
+			{/if}
 
 			<button
 				onclick={() => {

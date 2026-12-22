@@ -1,4 +1,7 @@
 import JSZip from 'jszip';
+import type { GameModeId, GuitarNoteMeta } from './ir';
+import { synthesizeMidiToWav } from './midiSynth';
+import { parseMusicXml, parseMxlArchive } from './musicxml';
 
 export interface ParsedOsuData {
 	metadata: Record<string, string>;
@@ -29,12 +32,15 @@ export interface ConvertedHitObject {
 	lane: number;
 	type: 'tap' | 'hold';
 	duration?: number | null;
+	meta?: GuitarNoteMeta | null;
 }
 
 export interface ConvertedChartData {
+	mode?: GameModeId;
 	difficultyName: string;
 	lanes: number;
 	noteScrollSpeed: number;
+	tuningMidi?: number[] | null;
 	lyrics?: { time: number; text: string }[] | null;
 }
 
@@ -165,12 +171,204 @@ function convertOsuDataToChart(osuData: ParsedOsuData): {
 	};
 }
 
-export async function processFileAndExtractData(fileBlob: Blob): Promise<ProcessedSongData> {
+function createSilentWav(durationSeconds: number, sampleRate = 22050): Uint8Array {
+	const numSamples = Math.max(sampleRate, Math.ceil(durationSeconds * sampleRate));
+	const dataSize = numSamples * 2; // 16-bit mono
+	const buffer = new ArrayBuffer(44 + dataSize);
+	const view = new DataView(buffer);
+	const writeStr = (offset: number, str: string) => {
+		for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+	};
+	writeStr(0, 'RIFF');
+	view.setUint32(4, 36 + dataSize, true);
+	writeStr(8, 'WAVE');
+	writeStr(12, 'fmt ');
+	view.setUint32(16, 16, true);
+	view.setUint16(20, 1, true); // PCM
+	view.setUint16(22, 1, true); // mono
+	view.setUint32(24, sampleRate, true);
+	view.setUint32(28, sampleRate * 2, true);
+	view.setUint16(32, 2, true);
+	view.setUint16(34, 16, true);
+	writeStr(36, 'data');
+	view.setUint32(40, dataSize, true);
+	return new Uint8Array(buffer);
+}
+
+export async function processFileAndExtractData(
+	fileBlob: Blob,
+	optionalAudioFile?: File
+): Promise<ProcessedSongData> {
 	const filename = fileBlob instanceof File ? fileBlob.name : '';
 	const fileExtension = filename.split('.').pop()?.toLowerCase();
 
-	if (!fileExtension || (fileExtension !== 'osz' && fileExtension !== 'mug')) {
-		throw new Error('Invalid file type. Only .osz and .mug files are accepted.');
+	const supportedExts = new Set(['osz', 'mug', 'xml', 'musicxml', 'mxl', 'zip']);
+	if (!fileExtension || !supportedExts.has(fileExtension)) {
+		throw new Error(
+			'Invalid file type. Only .osz, .mug, .xml, .musicxml, .mxl, and Songsterr .zip files are accepted.'
+		);
+	}
+
+	if (fileExtension === 'zip') {
+		const zip = await JSZip.loadAsync(await fileBlob.arrayBuffer());
+		const xmlEntry = Object.entries(zip.files).find(
+			([name, f]) =>
+				!f.dir &&
+				!name.startsWith('__MACOSX') &&
+				(name.toLowerCase().endsWith('.musicxml') || name.toLowerCase().endsWith('.xml'))
+		);
+		if (!xmlEntry) {
+			throw new Error('No .musicxml or .xml score file found inside .zip archive.');
+		}
+
+		const parsed = parseMusicXml(await xmlEntry[1].async('text'));
+		// Filter out tiny non-musical SFX tracks (e.g. 2-note Applause) when fuller tracks exist
+		const playableCharts = parsed.charts.filter((c) => c.notes.length >= 10);
+		const chartsToUse = playableCharts.length > 0 ? playableCharts : parsed.charts;
+
+		// Extract synced lyrics from Songsterr .raw.json if present
+		let extractedLyrics: { time: number; text: string }[] | null = null;
+		const rawJsonEntry = Object.entries(zip.files).find(
+			([name, f]) => !f.dir && !name.startsWith('__MACOSX') && name.toLowerCase().endsWith('.raw.json')
+		);
+		if (rawJsonEntry) {
+			try {
+				const rawObj = JSON.parse(await rawJsonEntry[1].async('text')) as {
+					tracks?: Array<{
+						lyrics?: Array<{ line?: number; offset?: number; text?: string }>;
+						newLyrics?: Array<{ offset?: number; text?: string }>;
+					}>;
+				};
+				const msPerMeasure = (60000 / Math.max(40, parsed.metadata.bpm)) * 4;
+				for (const tr of rawObj.tracks ?? []) {
+					const lyricBlock = tr.newLyrics?.[0] ?? tr.lyrics?.[0];
+					if (lyricBlock?.text && lyricBlock.text.trim().length > 10) {
+						const startMeasure = lyricBlock.offset ?? 0;
+						const lines = lyricBlock.text
+							.replace(/- /g, '')
+							.replace(/-/g, '')
+							.split(/\n+|\s{2,}/)
+							.map((l) => l.trim())
+							.filter((l) => l.length > 0);
+						if (lines.length > 0) {
+							extractedLyrics = lines.map((text, idx) => ({
+								time: Math.round((startMeasure + idx * 2) * msPerMeasure),
+								text
+							}));
+							break;
+						}
+					}
+				}
+			} catch {
+				// Ignore malformed raw.json lyrics
+			}
+		}
+
+		// Prefer bundled audio file inside the zip, else optionalAudioFile, else synthesize from bundled .mid!
+		const bundledAudioEntry = Object.entries(zip.files).find(
+			([name, f]) =>
+				!f.dir &&
+				!name.startsWith('__MACOSX') &&
+				/\.(mp3|wav|ogg)$/i.test(name)
+		);
+		const bundledMidiEntry = Object.entries(zip.files).find(
+			([name, f]) => !f.dir && !name.startsWith('__MACOSX') && /\.mid$/i.test(name)
+		);
+
+		let zipAudioContent: Uint8Array;
+		let zipAudioFilename: string;
+
+		if (optionalAudioFile) {
+			zipAudioContent = new Uint8Array(await optionalAudioFile.arrayBuffer());
+			zipAudioFilename = optionalAudioFile.name;
+		} else if (bundledAudioEntry) {
+			zipAudioContent = await bundledAudioEntry[1].async('uint8array');
+			zipAudioFilename = bundledAudioEntry[0].split('/').pop() ?? 'backing-track.mp3';
+		} else if (bundledMidiEntry) {
+			const midiBytes = await bundledMidiEntry[1].async('uint8array');
+			zipAudioContent = synthesizeMidiToWav(midiBytes, 22050);
+			zipAudioFilename = 'backing-track.wav';
+		} else {
+			const lastNoteEndMs = chartsToUse.reduce((max, c) => {
+				const chartMax = c.notes.reduce((m, n) => Math.max(m, n.timeMs + n.durationMs), 0);
+				return Math.max(max, chartMax);
+			}, 10_000);
+			zipAudioContent = createSilentWav(Math.min(600, lastNoteEndMs / 1000 + 3));
+			zipAudioFilename = 'backing-track.wav';
+		}
+
+		return {
+			metadata: {
+				title: parsed.metadata.title,
+				artist: parsed.metadata.artist,
+				audioFilename: zipAudioFilename,
+				bpm: parsed.metadata.bpm,
+				previewStartTime: 0
+			},
+			charts: chartsToUse.map((c) => ({
+				mode: c.mode,
+				difficultyName: c.difficultyName,
+				lanes: c.lanes,
+				noteScrollSpeed: c.noteScrollSpeed,
+				tuningMidi: c.tuningMidi ?? null,
+				lyrics: c.lyrics ?? extractedLyrics ?? null
+			})),
+			hitObjects: chartsToUse.map((c) =>
+				c.notes.map((n) => ({
+					time: n.timeMs,
+					lane: n.lane,
+					type: n.type,
+					duration: n.type === 'hold' ? n.durationMs : null,
+					meta: n.meta ?? null
+				}))
+			),
+			audioContent: zipAudioContent
+		};
+	}
+
+	if (fileExtension === 'xml' || fileExtension === 'musicxml' || fileExtension === 'mxl') {
+		const parsed =
+			fileExtension === 'mxl'
+				? await parseMxlArchive(await fileBlob.arrayBuffer())
+				: parseMusicXml(await fileBlob.text());
+
+		const lastNoteEndMs = parsed.charts.reduce((max, c) => {
+			const chartMax = c.notes.reduce((m, n) => Math.max(m, n.timeMs + n.durationMs), 0);
+			return Math.max(max, chartMax);
+		}, 10_000);
+
+		const audioContent = optionalAudioFile
+			? new Uint8Array(await optionalAudioFile.arrayBuffer())
+			: createSilentWav(Math.min(600, lastNoteEndMs / 1000 + 3));
+		const audioFilename = optionalAudioFile?.name ?? 'backing-track.wav';
+
+		return {
+			metadata: {
+				title: parsed.metadata.title,
+				artist: parsed.metadata.artist,
+				audioFilename,
+				bpm: parsed.metadata.bpm,
+				previewStartTime: 0
+			},
+			charts: parsed.charts.map((c) => ({
+				mode: c.mode,
+				difficultyName: c.difficultyName,
+				lanes: c.lanes,
+				noteScrollSpeed: c.noteScrollSpeed,
+				tuningMidi: c.tuningMidi ?? null,
+				lyrics: c.lyrics ?? null
+			})),
+			hitObjects: parsed.charts.map((c) =>
+				c.notes.map((n) => ({
+					time: n.timeMs,
+					lane: n.lane,
+					type: n.type,
+					duration: n.type === 'hold' ? n.durationMs : null,
+					meta: n.meta ?? null
+				}))
+			),
+			audioContent
+		};
 	}
 
 	let mugData: ProcessedSongData;

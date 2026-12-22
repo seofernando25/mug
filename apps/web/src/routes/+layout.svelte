@@ -17,8 +17,7 @@
 			currentPath === '/' ||
 			currentPath === '/login' ||
 			currentPath === '/register' ||
-			currentPath === '/claim-username' ||
-			currentPath.startsWith('/about');
+			currentPath === '/claim-username';
 
 		// If user is logged in but on a public page, redirect to app dashboard
 		if (sessionData?.data?.session && isPublicPage) {

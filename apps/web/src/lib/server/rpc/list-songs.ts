@@ -1,4 +1,4 @@
-import { db, s3 } from '@mug/db';
+import { db, storage } from '@mug/db';
 import { type } from 'arktype';
 import { routerBaseContext } from './context';
 
@@ -24,36 +24,13 @@ export const listSongsProcedure = routerBaseContext
 
 				return {
 					...s,
-					difficulties: uniqueDifficulties
+					difficulties: uniqueDifficulties,
+					imageUrl: s.imageS3Key ? storage.getUrl(s.imageS3Key) : null,
+					audioUrl: s.audioS3Key ? storage.getUrl(s.audioS3Key) : null
 				};
 			});
 
-			const itemsWithSignedUrls = await Promise.all(
-				items.map(async (item: (typeof items)[0]) => {
-					let imageUrl: string | null = null;
-					let audioUrl: string | null = null;
-
-					if (item.imageS3Key) {
-						imageUrl = s3.presign(item.imageS3Key, {
-							acl: 'public-read'
-						});
-					}
-
-					if (item.audioS3Key) {
-						audioUrl = s3.presign(item.audioS3Key, {
-							acl: 'public-read'
-						});
-					}
-
-					return {
-						...item,
-						imageUrl,
-						audioUrl
-					};
-				})
-			);
-
-			return { items: itemsWithSignedUrls };
+			return { items };
 		} catch (e: unknown) {
 			console.error('Error listing songs:', e);
 			throw new Error(e instanceof Error ? e.message : 'An error occurred while listing songs.');

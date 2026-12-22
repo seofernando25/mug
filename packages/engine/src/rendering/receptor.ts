@@ -1,161 +1,116 @@
-import { Colors } from './constants';
 import { Container, Graphics } from 'pixi.js';
-import { derived, get, type Readable } from 'svelte/store';
-import type { getHighwayMetrics } from './highway';
+import { DEFAULT_SKIN, type HighwayMetrics, type RenderSkin } from './contracts';
 
-export const DEFAULT_NOTE_HEIGHT_PROPORTION = 0.03; // 3% of canvas height
+const FLASH_DURATION_MS = 100;
 
-export function drawReceptor(
+interface ReceptorSlot {
+	graphics: Graphics;
+	laneColor: number;
+	isPressed: boolean;
+	flashRemainingMs: number;
+}
+
+export interface ReceptorLayer {
+	container: Container;
+	updateMetrics: (metrics: HighwayMetrics, skin?: RenderSkin) => void;
+	flash: (lane: number) => void;
+	setPressed: (lane: number, pressed: boolean) => void;
+	update: (deltaMs: number) => void;
+	destroy: () => void;
+}
+
+export function createReceptors(
 	parentContainer: Container,
-	positions: Readable<{ x: number; y: number }[]>,
-	size: Readable<{ width: number; height: number }>
-) {
+	initialMetrics: HighwayMetrics,
+	initialSkin: RenderSkin = DEFAULT_SKIN
+): ReceptorLayer {
 	const receptorContainer = new Container();
 	parentContainer.addChild(receptorContainer);
-	const individualReceptors: {
-		graphics: Graphics;
-		flash: () => void;
-		press: () => void;
-		release: () => void;
-	}[] = [];
 
-	const redraw = () => {
-		const currentPositions = get(positions);
-		const currentSize = get(size);
+	let metrics = initialMetrics;
+	let skin = initialSkin;
+	const slots: ReceptorSlot[] = [];
 
-		individualReceptors.forEach((receptor, index) => {
-			const pos = currentPositions[index];
-			if (!pos) return;
+	function drawSlot(slot: ReceptorSlot): void {
+		const width = metrics.noteWidth;
+		const height = metrics.noteHeight;
+		const g = slot.graphics;
 
-			receptor.graphics.x = pos.x;
-			receptor.graphics.y = pos.y;
+		g.clear();
+		if (slot.flashRemainingMs > 0) {
+			g.rect(-width / 2, -height / 2, width, height)
+				.stroke({ width: 4, color: slot.laneColor, alpha: 1 })
+				.fill({ color: slot.laneColor, alpha: 0.6 });
+		} else if (slot.isPressed) {
+			g.rect(-width / 2, -height / 2, width * 0.95, height * 0.95)
+				.stroke({ width: 4, color: slot.laneColor, alpha: 1 })
+				.fill({ color: slot.laneColor, alpha: 0.4 });
+		} else {
+			g.rect(-width / 2, -height / 2, width, height)
+				.stroke({ width: 4, color: slot.laneColor, alpha: 0.5 })
+				.fill({ color: 0x000000, alpha: 0.3 });
+		}
+	}
 
-			// Match GameNote width (90% of lane)
-			const width = currentSize.width * 0.9;
-			const height = 30; // Match GameNote height approximately
+	function layoutSlots(): void {
+		for (let i = 0; i < slots.length; i++) {
+			const slot = slots[i];
+			slot.laneColor = skin.laneColors[i % skin.laneColors.length];
+			slot.graphics.x = metrics.x + i * metrics.laneWidth + metrics.laneWidth / 2;
+			slot.graphics.y = metrics.receptorYPosition;
+			drawSlot(slot);
+		}
+	}
 
-			const laneColor = Colors.LANE_COLORS[index % Colors.LANE_COLORS.length];
-
-			receptor.graphics.clear();
-
-			// Receptor Frame
-			receptor.graphics
-				.rect(-width / 2, -height / 2, width, height)
-				.stroke({ width: 4, color: laneColor, alpha: 0.5 })
-				.fill({ color: 0x000000, alpha: 0.3 }); // Dark background for contrast
-		});
-	};
-
-	get(positions).forEach((pos, index) => {
+	for (let i = 0; i < metrics.numLanes; i++) {
 		const graphics = new Graphics();
-		graphics.x = pos.x;
-		graphics.y = pos.y;
 		graphics.zIndex = 1;
 		receptorContainer.addChild(graphics);
+		slots.push({
+			graphics,
+			laneColor: skin.laneColors[i % skin.laneColors.length],
+			isPressed: false,
+			flashRemainingMs: 0
+		});
+	}
 
-		const laneColor = Colors.LANE_COLORS[index % Colors.LANE_COLORS.length];
-
-		const flash = () => {
-			const s = get(size);
-			const width = s.width * 0.9;
-			const height = 30;
-
-			// Bright flash on hit
-			graphics
-				.clear()
-				.rect(-width / 2, -height / 2, width, height)
-				.stroke({ width: 4, color: laneColor, alpha: 1 })
-				.fill({ color: laneColor, alpha: 0.6 });
-
-			setTimeout(() => {
-				// Revert to default state
-				if (graphics.destroyed) return;
-				graphics
-					.clear()
-					.rect(-width / 2, -height / 2, width, height)
-					.stroke({ width: 4, color: laneColor, alpha: 0.5 })
-					.fill({ color: 0x000000, alpha: 0.3 });
-			}, 100);
-		};
-
-		const press = () => {
-			const s = get(size);
-			const width = s.width * 0.9;
-			const height = 30;
-			// Pressed state (held down)
-			graphics
-				.clear()
-				.rect(-width / 2, -height / 2, width * 0.95, height * 0.95) // Slight shrink effect
-				.stroke({ width: 4, color: laneColor, alpha: 1 })
-				.fill({ color: laneColor, alpha: 0.4 });
-		};
-
-		const release = () => {
-			const s = get(size);
-			const width = s.width * 0.9;
-			const height = 30;
-			// Back to default
-			graphics
-				.clear()
-				.rect(-width / 2, -height / 2, width, height)
-				.stroke({ width: 4, color: laneColor, alpha: 0.5 })
-				.fill({ color: 0x000000, alpha: 0.3 });
-		};
-
-		individualReceptors.push({ graphics, flash, press, release });
-	});
-
-	// Initial draw
-	redraw();
-
-	// Set up subscriptions for reactivity
-	const unsubPositions = positions.subscribe(() => redraw());
-	const unsubSize = size.subscribe(() => redraw());
-
-	const destroy = () => {
-		unsubPositions();
-		unsubSize();
-		parentContainer.removeChild(receptorContainer);
-		receptorContainer.destroy({ children: true });
-	};
+	layoutSlots();
 
 	return {
 		container: receptorContainer,
-		receptors: individualReceptors,
-		redraw,
-		destroy
-	};
-}
-
-// Get positions for each receptor
-export function getReceptorPositions(
-	highwayMetrics: Readable<ReturnType<typeof getHighwayMetrics>>
-) {
-	return derived(highwayMetrics, (m) => {
-		const positions = [];
-		for (let i = 0; i < m.numLanes; i++) {
-			positions.push({
-				x: m.x + i * m.laneWidth + m.laneWidth / 2, // Center of the lane
-				y: m.receptorYPosition
-			});
+		updateMetrics: (nextMetrics: HighwayMetrics, nextSkin?: RenderSkin) => {
+			metrics = nextMetrics;
+			if (nextSkin) skin = nextSkin;
+			layoutSlots();
+		},
+		flash: (lane: number) => {
+			const slot = slots[lane];
+			if (!slot || slot.graphics.destroyed) return;
+			slot.flashRemainingMs = FLASH_DURATION_MS;
+			drawSlot(slot);
+		},
+		setPressed: (lane: number, pressed: boolean) => {
+			const slot = slots[lane];
+			if (!slot || slot.graphics.destroyed) return;
+			if (slot.isPressed === pressed) return;
+			slot.isPressed = pressed;
+			drawSlot(slot);
+		},
+		update: (deltaMs: number) => {
+			if (deltaMs <= 0) return;
+			for (let i = 0; i < slots.length; i++) {
+				const slot = slots[i];
+				if (slot.flashRemainingMs > 0) {
+					slot.flashRemainingMs = Math.max(0, slot.flashRemainingMs - deltaMs);
+					if (slot.flashRemainingMs === 0 && !slot.graphics.destroyed) {
+						drawSlot(slot);
+					}
+				}
+			}
+		},
+		destroy: () => {
+			parentContainer.removeChild(receptorContainer);
+			receptorContainer.destroy({ children: true });
 		}
-		return positions;
-	});
-}
-
-// Get standard size for receptors
-export function getReceptorSize(
-	canvasWidth: number,
-	canvasHeight: number,
-	numLanesIfKnown?: number
-) {
-	const lanes = numLanesIfKnown ?? 4;
-	const highwayWidthProportion = lanes <= 4 ? 0.5 : lanes <= 6 ? 0.6 : 0.75;
-	const totalHighwayWidth = canvasWidth * highwayWidthProportion;
-	const typicalLaneWidth = totalHighwayWidth / lanes;
-
-	return {
-		width: typicalLaneWidth,
-		height: 30
 	};
 }
